@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111824">
+  <title>实时语音助手</title>
+  <script type="module" src="/main.js"></script>
+</head>
+<body>
+  <main class="layout">
+    <header>
+      <div>
+        <p class="eyebrow">LIVEKIT / 语音工作台</p>
+        <h1>实时语音助手</h1>
+      </div>
+      <span class="status" id="status" role="status">未连接</span>
+    </header>
+    <div class="workspace">
+      <section class="console" aria-labelledby="session-heading">
+        <div class="signal" aria-hidden="true">
+          <div class="orb"></div>
+          <div class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="controls">
+          <h2 id="session-heading">语音会话</h2>
+          <p id="device" class="muted">连接后请求麦克风权限。</p>
+          <label for="key">访问密钥 <small>（本地演示可留空）</small></label>
+          <input type="password" id="key" autocomplete="off">
+          <button id="connect">连接麦克风</button>
+          <button id="disconnect" class="quiet" disabled>断开</button>
+          <button id="forget" class="quiet" disabled>清除会话</button>
+        </div>
+      </section>
+      <section class="conversation" aria-labelledby="conversation-heading">
+        <div class="conversation-header">
+          <h2 id="conversation-heading">对话记录</h2>
+          <span id="mode" class="muted"></span>
+        </div>
+        <ol id="messages" aria-label="对话" aria-live="polite"></ol>
+        <p id="hint" class="hint" aria-live="polite">连接后直接说话。</p>
+      </section>
+    </div>
+    <p id="error" class="error" role="alert"></p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,103 @@
+# LiveKit 中文实时语音助手
+
+一个可本地运行的中文 Voice Agent。浏览器通过 LiveKit 发送麦克风音轨，Python 服务负责流式语音识别、话轮判断和打断，再把千问生成的文字逐段合成为语音。适合在同一套应用里研究语音交互延迟、调试打断规则和替换模型。
+
+## 架构
+
+```mermaid
+flowchart LR
+    Mic["浏览器麦克风"] -->|"WebRTC 音轨"| Audio["LiveKit → 16 kHz 单声道 PCM"]
+    Audio --> VAD["Silero VAD · 32 ms 分帧"]
+    Audio --> ASR["流式 Paraformer"]
+    VAD --> Turn["动态尾点与打断"]
+    ASR -->|"Partial"| Turn
+    Turn -->|"确认话轮结束"| ASR
+    ASR -->|"Final"| LLM["千问 · 流式文本"]
+    LLM --> TTS["按边界切分 · Edge TTS"]
+    TTS -->|"24 kHz PCM · LiveKit 数据通道"| Player["浏览器 AudioWorklet"]
+    Player -->|"已消费采样数"| History["提交已播放的对话历史"]
+```
+
+## 技术亮点
+
+| 模块 | 实现 |
+| --- | --- |
+| **流式 ASR** | Paraformer 每个话轮独立维护缓存，按 480 ms 音频块接收新增数据。尾点确认后用同一个会话处理剩余音频并定稿。应用启动时预热模型，也可切换为 faster-whisper CPU。 |
+| **动态尾点** | Silero 先判断当前帧是否有语音。规则结合句中停顿、句尾能量、可用的音高、Partial 文本稳定度和中文续接词，动态计算需要等待的静音时长。 |
+| **两阶段打断** | 播放中检测到约 128 ms 人声时先短暂暂停。ASR 文本用于识别打断指令、过滤短附和，并确认是否取消原回复。证据不足时可以恢复播放。 |
+| **流式生成与合成** | LLM 生成和 TTS 消费由两个异步任务通过有界队列衔接。首段文本沿标点等合法边界提交，PyAV 将 Edge 返回的 MP3 增量解码为 PCM。 |
+| **播放对齐与追踪** | AudioWorklet 回报已消费采样位置。后端按完整合成片段提交助手历史，避免把已取消的回复内容继续传给 LLM。连接代次和回复代次用于过滤过期事件。服务端记录 Trace ID 与阶段耗时。 |
+
+当前版本使用混合的单声道麦克风输入。浏览器会请求回声消除和降噪，应用暂未接入旁人语音隔离或目标说话人识别。会话历史存储在内存中，适合本地和单进程部署。
+
+## 实测延迟
+
+Windows 本机，RTX 3060 Laptop 6 GB。同一段 2.09 秒合成中文问句，经浏览器麦克风测试轨、LiveKit、真实 ASR、千问和 Edge TTS。
+
+| 指标 | Whisper small CPU INT8，3 次成功的中位数 | Paraformer GPU，1 次完整测试 |
+| --- | ---: | ---: |
+| 服务端确认尾点 → 最终转写 | 2.70 s | 93 ms |
+| 测试语音结束 → AudioWorklet 开始消费回复采样 | 5.80 s | 3.63 s |
+
+这是一组本机联调结果。Paraformer 这一轮的 Edge TTS 首包为 2.00 s。正式评估还需要更多真实语料、连续对话、噪声场景和设备录音。此前另有一次 Whisper 连续提问在最终识别阶段失败，未纳入成功样本统计。
+
+## 快速启动（Windows）
+
+需要 [uv](https://docs.astral.sh/uv/getting-started/installation/)、Node.js 22.12+ 或 24 LTS，以及 [LiveKit Server Windows x64](https://github.com/livekit/livekit/releases)。将项目放在 D 盘，解压 LiveKit 的 `livekit-server.exe` 到项目的 `.livekit` 目录。在项目根目录运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+脚本会在项目目录内准备 Python、安装锁定依赖、构建前端并生成本地 `.env`。默认是演示模式，用固定转录和提示音验证链路。另开两个终端，在第一个终端启动 LiveKit：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-livekit.ps1
+```
+
+在第二个终端启动应用：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn voice.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+打开 [http://localhost:8000](http://localhost:8000)，连接麦克风并说一段话。使用 `127.0.0.1` 访问时，将 `APP_ORIGIN` 同步改为该地址。如果本机有多块网卡，可向 `start-livekit.ps1` 传入 `-NodeIp` 指定 ICE 候选 IP。
+
+### 启用真实模型
+
+建议使用 D 盘的 Python 3.12，初始化依赖时可向 `setup.ps1` 传入 `-Python` 和解释器路径。选定该环境后，安装与显卡驱动兼容的 [PyTorch 和 torchaudio](https://pytorch.org/get-started/locally/)，以及 `silero-vad==6.2.0`。使用 Paraformer 时再安装 `funasr==1.3.0`，下载 [官方流式权重](https://huggingface.co/funasr/paraformer-zh-streaming) 到本地 `.models/paraformer-zh-streaming`，目录内包含 `model.pt`、配置、词表和前处理文件。
+
+在本地 `.env` 填写下列设置。千问凭证仅由 Python 服务读取，仓库模板中的 `LLM_API_KEY` 留空。
+
+```dotenv
+VOICE_MODE=real
+ASR_PROVIDER=paraformer
+PARAFORMER_MODEL=.models/paraformer-zh-streaming
+PARAFORMER_DEVICE=cuda:0
+LLM_MODEL=qwen3.7-flash
+LLM_API_KEY=
+TTS_PROVIDER=edge
+EDGE_TTS_VOICE=zh-CN-XiaoxiaoNeural
+```
+
+- 无 CUDA 时可选择 `PARAFORMER_DEVICE=cpu`。使用 Whisper 时安装 `faster-whisper`，设置 `ASR_PROVIDER=whisper`，并填写 `WHISPER_MODEL` 指向 CTranslate2 模型目录。
+- Edge TTS 需要联网，使用 Edge 时 `TTS_API_KEY` 可留空。
+- 已按项目的 Conda 目录布局安装到 `D:\conda\envs\test` 时，可用 `start-app.ps1` 启动，或通过 `-CondaEnv` 指定环境目录。
+
+## 阅读代码与测试
+
+| 路径 | 内容 |
+| --- | --- |
+| [`voice/gateway.py`](voice/gateway.py) | 房间连接、麦克风订阅和媒体入口 |
+| [`voice/turn.py`](voice/turn.py) | 动态尾点、打断规则与文本切分 |
+| [`voice/streaming_asr.py`](voice/streaming_asr.py) | Paraformer 增量推理和话轮缓存 |
+| [`voice/runtime.py`](voice/runtime.py) | 会话状态、生成与播放调度 |
+| [`web/playback.js`](web/playback.js) | 浏览器 PCM 播放及进度事件 |
+| [架构和协议](docs/ARCHITECTURE.md) | 音频格式、事件协议、会话隔离和背压 |
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+npm test
+```
+
+`/healthz` 检查进程存活，`/readyz` 检查前端和 LiveKit 连通性，`/api/metrics` 提供 ASR、LLM、TTS 和播放阶段统计。

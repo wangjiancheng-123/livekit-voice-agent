@@ -1,0 +1,5 @@
+# Optional. Use Python 3.12 and a pre-provisioned CTranslate2 Whisper model.
+faster-whisper==1.2.1
+silero-vad==6.2.0
+torch==2.8.0
+torchaudio==2.8.0
