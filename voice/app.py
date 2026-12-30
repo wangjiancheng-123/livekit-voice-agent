@@ -20,6 +20,7 @@ from .providers import Demo, Real, silero
 from .store import MemoryStore
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
+SHUTDOWN_TIMEOUT = 10
 
 
 class Service:
@@ -28,6 +29,7 @@ class Service:
         self.metrics = Metrics()
         self.store = MemoryStore(cfg.ttl, capacity=cfg.max_sessions * 8)
         self.gateways = {}
+        self.retiring = set()
         self.lock = asyncio.Lock()
         self.rate_bucket = 0
         self.rate_count = 0
@@ -44,6 +46,30 @@ class Service:
         if self.rate_count > max(30, self.cfg.max_sessions * 5):
             raise HTTPException(429, "连接请求过多")
 
+    def retire(self, gateway):
+        # Invalidate synchronously while the session mapping is still protected.
+        gateway.core.closed.set()
+        task = asyncio.create_task(gateway.close())
+        self.retiring.add(task)
+
+        def finished(done):
+            self.retiring.discard(done)
+            if not done.cancelled() and done.exception() is not None:
+                self.metrics.count("gateway_close_failure")
+
+        task.add_done_callback(finished)
+
+    async def shutdown(self):
+        async with self.lock:
+            for gateway in self.gateways.values():
+                self.retire(gateway)
+            self.gateways.clear()
+        if self.retiring:
+            _, pending = await asyncio.wait(self.retiring, timeout=SHUTDOWN_TIMEOUT)
+            if pending:
+                self.metrics.count("gateway_shutdown_timeout", len(pending))
+        await self.providers.close()
+
     async def reap(self):
         while True:
             await asyncio.sleep(1)
@@ -56,7 +82,7 @@ class Service:
                         self.gateways.pop(sid)
                         self.metrics.count("connection_closed")
                         self.store.renew(core.session)
-                        await gateway.close()
+                        self.retire(gateway)
                     else:
                         self.store.renew(core.session)
                 self.store.purge()
@@ -85,12 +111,15 @@ class Service:
                     raise HTTPException(503, "会话存储已满") from None
             session.version += 1
             self.store.renew(session)
+            try:
+                gateway = LiveKitGateway(self.cfg, session, self.providers, self.metrics)
+            except Exception:
+                session.version -= 1
+                if sid is None:
+                    self.store.sessions.pop(session.id, None)
+                raise HTTPException(503, "LiveKit 房间暂时不可用") from None
             if prior:
-                self.gateways.pop(sid)
-                await prior.close()
-
-            # Limit external connection attempts without holding the global state lock.
-            gateway = LiveKitGateway(self.cfg, session, self.providers, self.metrics)
+                self.retire(prior)
             self.gateways[session.id] = gateway
         try:
             await gateway.open()
@@ -103,7 +132,7 @@ class Service:
                     self.gateways.pop(session.id)
                     if sid is None:
                         self.store.sessions.pop(session.id, None)
-            await gateway.close()
+                    self.retire(gateway)
             if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
                 raise
             self.metrics.count("livekit_connect_failed")
@@ -123,7 +152,7 @@ class Service:
             self.store.sessions.pop(sid)
             gateway = self.gateways.pop(sid, None)
             if gateway:
-                await gateway.close()
+                self.retire(gateway)
 
 
 async def checked_body(request, cfg):
@@ -171,8 +200,7 @@ def create_app(cfg=None):
         finally:
             service.reaper.cancel()
             await asyncio.gather(service.reaper, return_exceptions=True)
-            await asyncio.gather(*(g.close() for g in service.gateways.values()))
-            await service.providers.close()
+            await service.shutdown()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     host = urlsplit(cfg.origin).hostname

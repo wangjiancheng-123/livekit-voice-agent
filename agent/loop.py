@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import asdict
 
-from .events import AgentEvent, ChatEvent, ChatFinishEvent, TextEvent, ToolCallEvent
+from .events import AgentEvent, ChatEvent, ChatFinishEvent, TextEvent, ToolCallEvent, ToolExecution, ToolStatus
 from .executor import ToolExecutor
 from .prompts import agent_system_prompt
 
@@ -38,7 +38,9 @@ class AgentLoop:
         self.max_tokens = max_tokens
         self.max_total_tokens = max_total_tokens
 
-    async def run(self, messages: list[dict], *, tool_choice="auto") -> AsyncIterator[AgentEvent]:
+    async def run(self, messages: list[dict], *, tool_choice="auto",
+                  executions: dict[str, ToolExecution] | None = None) -> AsyncIterator[AgentEvent]:
+        executions = {} if executions is None else executions
         context = [{"role": "system", "content": agent_system_prompt()}, *messages]
         tools = self.executor.registry.schemas()
         remaining = self.max_total_tokens
@@ -84,6 +86,10 @@ class AgentLoop:
             if remaining <= 0:
                 raise AgentLoopError("token_limit")
 
+            ids = {call.call_id for call in calls}
+            if len(ids) != len(calls) or ids.intersection(executions):
+                raise AgentLoopError("duplicate_call_id")
+            executions.update((call.call_id, ToolExecution(call.call_id)) for call in calls)
             context.append({
                 "role": "assistant", "content": "".join(text) or None,
                 "tool_calls": [
@@ -92,14 +98,24 @@ class AgentLoop:
                     for call in calls
                 ],
             })
-            for call in calls:
-                yield call
-                async with _before_deadline(deadline):
-                    result = await self.executor.execute(call)
-                content = {"ok": result.ok, "result": result.result,
-                           "error": asdict(result.error) if result.error else None}
-                context.append({"role": "tool", "tool_call_id": call.call_id,
-                                "content": json.dumps(content, ensure_ascii=False, allow_nan=False)})
-                yield result
+            try:
+                for call in calls:
+                    yield call
+                    async with _before_deadline(deadline):
+                        result = await self.executor.execute(call, executions[call.call_id])
+                    content = {"ok": result.ok, "result": result.result,
+                               "error": asdict(result.error) if result.error else None}
+                    if result.status in (ToolStatus.UNKNOWN, ToolStatus.CANCELLED):
+                        content["status"] = result.status
+                        if executions[call.call_id].external_running is not None:
+                            content["external_running"] = executions[call.call_id].external_running
+                    context.append({"role": "tool", "tool_call_id": call.call_id,
+                                    "content": json.dumps(content, ensure_ascii=False, allow_nan=False)})
+                    yield result
+            finally:
+                for call in calls:
+                    execution = executions[call.call_id]
+                    if execution.status == ToolStatus.PENDING:
+                        execution.status = ToolStatus.CANCELLED
             # A forced first choice must not force the model to repeat it indefinitely.
             tool_choice = "auto"

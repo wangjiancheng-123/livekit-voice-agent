@@ -8,6 +8,7 @@ from jsonschema.exceptions import SchemaError
 
 from agent import TextEvent, ToolCallEvent, ToolExecutor, ToolRegistry, ToolResultEvent, ToolSchema, build_registry
 from agent.prompts import SYSTEM_PROMPT, TOOL_RULES, agent_system_prompt
+from agent import ToolExecution, ToolStatus
 
 
 @pytest.fixture
@@ -145,3 +146,56 @@ async def test_caller_cancellation_propagates_and_runs_cleanup():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned.is_set()
+
+
+async def test_cancelled_wait_does_not_claim_external_job_stopped():
+    started, release = asyncio.Event(), asyncio.Event()
+    execution = ToolExecution("external")
+
+    async def handler(*, execution):
+        execution.external_task = asyncio.create_task(release.wait())
+        started.set()
+        await asyncio.shield(execution.external_task)
+        return {"value": 42}
+
+    registry = ToolRegistry()
+    registry.register(ToolSchema("job", "test", {"type": "object"}), handler, external=True)
+    executor = ToolExecutor(registry)
+    task = asyncio.create_task(executor.execute(ToolCallEvent("external", "job", "{}"), execution))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        assert execution.status == ToolStatus.RUNNING
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+        assert execution.wait_cancelled and execution.handler_done
+        assert execution.external_running and execution.status == ToolStatus.UNKNOWN
+        assert not executor.pending
+    finally:
+        release.set()
+        await execution.external_task
+    assert execution.external_running is False and execution.status == ToolStatus.UNKNOWN
+
+
+async def test_timeout_detaches_noncooperative_handler_without_accepting_late_result():
+    release = asyncio.Event()
+    execution = ToolExecution("late")
+
+    async def handler():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+            return {"value": 42}
+
+    executor = custom_executor(handler, timeout=0.02)
+    try:
+        result = await asyncio.wait_for(executor.execute(ToolCallEvent("late", "custom", "{}"), execution), 1)
+        assert result.status == ToolStatus.UNKNOWN and result.error.code == "timeout"
+        assert execution.wait_cancelled and not execution.handler_done and executor.pending
+    finally:
+        release.set()
+        await asyncio.gather(*executor.pending)
+    assert execution.handler_done and execution.status == ToolStatus.UNKNOWN
+    assert not executor.pending

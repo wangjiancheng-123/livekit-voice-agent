@@ -1,5 +1,7 @@
 import re
 
+from agent import ToolStatus
+
 from .turn import TextCommit, normalized
 
 # Only these neutral phrases may be explicitly flushed at a tool boundary.
@@ -21,14 +23,18 @@ RESULT_CLAIM = re.compile(
 class AgentSpeech:
     """Keep speculative result claims away from playback until the round is resolved."""
 
-    def __init__(self):
+    def __init__(self, executions):
         self.buffer = TextCommit()
         self.held = []
-        self.tool_ok = None
+        self.executions = executions
+
+    def all_succeeded(self):
+        return bool(self.executions) and all(item.status == ToolStatus.SUCCEEDED
+                                             for item in self.executions.values())
 
     def feed(self, text: str, *, low_buffer: bool):
         for part in self.buffer.feed(text, low_buffer=low_buffer):
-            if self.held or (self.tool_ok is not True and RESULT_CLAIM.search(part)):
+            if self.held or (RESULT_CLAIM.search(part) and not self.all_succeeded()):
                 self.held.append(part)
             else:
                 yield part
@@ -43,8 +49,16 @@ class AgentSpeech:
 
     def finish(self):
         tail = list(self.buffer.feed("", final=True))
-        if self.tool_ok is False and (self.held or any(RESULT_CLAIM.search(part) for part in tail)):
-            yield "这次工具调用没有成功，请稍后再试。"
+        if self.executions and not self.all_succeeded() and (
+            self.held or any(RESULT_CLAIM.search(part) for part in tail)
+        ):
+            states = {item.status for item in self.executions.values()}
+            if ToolStatus.UNKNOWN in states:
+                yield "有工具调用的结果尚未确认。"
+            elif ToolStatus.SUCCEEDED in states:
+                yield "有部分工具调用未成功。"
+            else:
+                yield "这次工具调用没有成功，请稍后再试。"
             return
         yield from self.held
         yield from tail

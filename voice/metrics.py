@@ -18,6 +18,11 @@ class Metrics:
     def observe(self, name, ms):
         self.samples[name].append(round(ms, 3))
 
+    def tts_failure(self, stage, error):
+        # Never log exception bodies, which may include URLs or request headers.
+        self.count("tts_failure_" + stage)
+        log.warning("tts_failure stage=%s error=%s", stage, type(error).__name__)
+
     def snapshot(self):
         timings = {}
         for key, window in self.samples.items():

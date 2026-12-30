@@ -10,6 +10,7 @@ from .runtime import Connection
 from .turn import Framer
 
 SDK_FRAMES = 32
+CONNECT_CLOSE_TIMEOUT = 1.0
 
 
 class ReceiveLimit(rtc.FrameProcessor[rtc.AudioFrame]):
@@ -66,6 +67,7 @@ class LiveKitGateway:
         self.rate_count = 0
         self.connect_task = None
         self.close_task = None
+        self.pending_cleanup = set()
 
         self.room.on("track_subscribed", self.track_subscribed)
         self.room.on("track_unsubscribed", self.track_unsubscribed)
@@ -173,17 +175,27 @@ class LiveKitGateway:
             self.close_task = asyncio.create_task(self.shutdown())
         await asyncio.shield(self.close_task)
 
+    async def wait_cleanup(self, task, seconds, stage):
+        self.pending_cleanup.add(task)
+
+        def finished(done):
+            self.pending_cleanup.discard(done)
+            if not done.cancelled() and done.exception() is not None:
+                self.metrics.count("livekit_close_failure")
+
+        task.add_done_callback(finished)
+        _, pending = await asyncio.wait({task}, timeout=seconds)
+        if pending:
+            self.metrics.count("livekit_" + stage + "_close_timeout")
+            task.cancel()
+
     async def shutdown(self):
         if self.connect_task is not None and not self.connect_task.done():
             self.connect_task.cancel()
-            await asyncio.gather(self.connect_task, return_exceptions=True)
+            await self.wait_cleanup(self.connect_task, CONNECT_CLOSE_TIMEOUT, "connect")
         try:
             await self.core.close()
             if self.core.audio_output is not None:
-                await self.core.audio_output.aclose()
+                await self.wait_cleanup(asyncio.create_task(self.core.audio_output.aclose()), 2, "audio")
         finally:
-            try:
-                async with asyncio.timeout(5):
-                    await self.room.disconnect()
-            except Exception:
-                self.metrics.count("livekit_close_failure")
+            await self.wait_cleanup(asyncio.create_task(self.room.disconnect()), 5, "room")

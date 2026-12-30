@@ -19,13 +19,15 @@ class RegisteredTool:
     schema: ToolSchema
     validator: Draft202012Validator
     handler: ToolHandler
+    external: bool
 
 
 class ToolRegistry:
     def __init__(self):
         self._tools: dict[str, RegisteredTool] = {}
 
-    def register(self, schema: ToolSchema, handler: ToolHandler) -> None:
+    def register(self, schema: ToolSchema, handler: ToolHandler, *, external: bool = False) -> None:
+        """External handlers receive a private execution keyword for tracking a job."""
         if not schema.name.strip() or schema.name in self._tools:
             raise ValueError("Tool name must be nonempty and unique")
         if not iscoroutinefunction(handler):
@@ -35,8 +37,10 @@ class ToolRegistry:
         Draft202012Validator.check_schema(snapshot.parameters)
         if snapshot.parameters.get("type") != "object":
             raise ValueError("Tool parameters must describe a JSON object")
+        if external and "execution" in snapshot.parameters.get("properties", {}):
+            raise ValueError("execution is reserved for external job tracking")
         validator = Draft202012Validator(snapshot.parameters, format_checker=Draft202012Validator.FORMAT_CHECKER)
-        self._tools[schema.name] = RegisteredTool(snapshot, validator, handler)
+        self._tools[schema.name] = RegisteredTool(snapshot, validator, handler, external)
 
     def get(self, name: str) -> RegisteredTool | None:
         return self._tools.get(name)

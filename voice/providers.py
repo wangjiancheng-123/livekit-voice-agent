@@ -105,6 +105,8 @@ async def _chat_data(provider, payload):
             if not stream.is_success:
                 raise LLMHTTPError(stream.status_code)
             pending = bytearray()
+            event = bytearray()
+            first_line = True
             async for chunk in stream.aiter_bytes():
                 pending.extend(chunk)
                 while (end := pending.find(b"\n")) >= 0:
@@ -112,8 +114,19 @@ async def _chat_data(provider, payload):
                         raise ValueError("LLM event exceeds size limit")
                     line = bytes(pending[:end]).rstrip(b"\r")
                     del pending[:end + 1]
-                    if line.startswith(b"data:"):
-                        yield line[5:].strip()
+                    if first_line:
+                        line = line.removeprefix(b"\xef\xbb\xbf")
+                        first_line = False
+                    if not line:
+                        if event:
+                            yield bytes(event[:-1])
+                            event.clear()
+                        continue
+                    if line == b"data" or line.startswith(b"data:"):
+                        event.extend(line[5:].removeprefix(b" "))
+                        event.append(10)
+                        if len(event) > 16385:
+                            raise ValueError("LLM event exceeds size limit")
                 if len(pending) > 16384:
                     raise ValueError("incomplete LLM event exceeds size limit")
 
@@ -248,9 +261,11 @@ class Real:
 
     async def speech(self, text):
         cfg = self.settings
+        started = time.perf_counter()
         async with self.tts_slots:
+            self.metrics.observe("tts_slot_wait", (time.perf_counter() - started) * 1000)
             if cfg.tts_provider == "edge":
-                async with aclosing(edge_pcm(text, cfg.edge_voice)) as audio:
+                async with aclosing(edge_pcm(text, cfg.edge_voice, settings=cfg, metrics=self.metrics)) as audio:
                     async for chunk in audio:
                         yield chunk
                 return

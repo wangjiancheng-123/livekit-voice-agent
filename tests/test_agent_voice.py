@@ -7,7 +7,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from agent import ChatFinishEvent, TextEvent, ToolCallEvent, ToolSchema
+from agent import ChatFinishEvent, TextEvent, ToolCallEvent, ToolSchema, ToolStatus
 from voice.config import FRAME_BYTES, Settings
 from voice.metrics import Metrics
 from voice.protocol import Command
@@ -196,6 +196,62 @@ async def test_tool_failure_does_not_speak_false_success(error):
         await core.close()
 
 
+@pytest.mark.parametrize("same_round", [True, False])
+async def test_success_does_not_hide_an_earlier_failure(same_round):
+    bad = ToolCallEvent("bad", "missing", "{}")
+    rounds = [[bad, CALC, TOOLS]] if same_round else [[bad, TOOLS], [CALC, TOOLS]]
+    provider = SpeechProvider(*rounds, [TextEvent("结果是42。"), END])
+    core, events = connect(provider)
+    try:
+        await expect(events, "session_ready")
+        resp = reply(core)
+        await finish(core, events, resp)
+        assert resp.executions["bad"].status == ToolStatus.FAILED
+        assert resp.executions[CALC.call_id].status == ToolStatus.SUCCEEDED
+        assert provider.spoken == ["有部分工具调用未成功。"]
+        assert resp.turn.heard == provider.spoken[0]
+    finally:
+        await core.close()
+
+
+@pytest.mark.parametrize("agent_enabled", [True, False])
+@pytest.mark.parametrize("stall", ["tts", "playback"])
+async def test_stalled_playback_does_not_hold_llm_slot(agent_enabled, stall):
+    provider = SpeechProvider()
+    provider.settings = Settings(llm_key="synthetic")
+    provider.chat = Real.chat.__get__(provider)
+    provider.chat_events = Real.chat_events.__get__(provider)
+    provider.llm_slots = asyncio.Semaphore(1)
+    if stall == "tts":
+        provider.release_tts.clear()
+    chunks = [{"choices": [{"index": 0, "delta": {"content": "这是测试句子。"}}]}] * 40
+    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    data = b"".join(b"data: " + json.dumps(chunk).encode() + b"\n\n" for chunk in chunks)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=data + b"data: [DONE]\n\n"))
+    async with httpx.AsyncClient(transport=transport) as provider.http:
+        core, events = connect(provider, agent_enabled=agent_enabled)
+        try:
+            await expect(events, "session_ready")
+            resp = reply(core)
+            await asyncio.wait_for(provider.tts_started.wait(), 1)
+            if stall == "playback":
+                # Thirteen 60 ms packets fill the 800 ms window until an ACK arrives.
+                for _ in range(13):
+                    await expect(events, "tts_audio")
+                assert resp.sent == 13 * 1440 and resp.played == 0
+            # The second request must obtain the only slot while output is blocked.
+            async with asyncio.timeout(1):
+                result = [part async for part in provider.chat([])]
+            assert len(result) == 40 and not resp.task.done()
+            assert resp.sent == (0 if stall == "tts" else 13 * 1440)
+            assert not provider.llm_slots.locked()
+            await core.stop_response("barge_in")
+            await asyncio.gather(resp.task, return_exceptions=True)
+            assert provider.tts_closed.is_set() and not resp.turn.heard
+        finally:
+            await core.close()
+
+
 async def test_barge_in_cancels_stream_and_tts():
     class Stream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -250,6 +306,8 @@ async def test_barge_in_during_tool_before_first_audio_and_late_result():
         assert first.sent == 0
         await interrupt(core, events)
         await asyncio.wait_for(cancelled.wait(), 1)
+        state = first.executions["slow"]
+        assert state.status == ToolStatus.UNKNOWN and state.wait_cancelled and not state.handler_done
         for _ in range(4):
             core.add_frame(bytes(FRAME_BYTES))
         start = await expect(events, "response_start")
@@ -262,6 +320,7 @@ async def test_barge_in_during_tool_before_first_audio_and_late_result():
         await finish(core, events, second)
         assert not first.turn.heard and second.turn.heard == "新的回答。"
         assert len(provider.contexts) == 2 and provider.spoken == ["新的回答。"]
+        assert state.handler_done and state.status == ToolStatus.UNKNOWN
         assert all(m["role"] != "tool" for m in provider.contexts[-1])
     finally:
         release.set()
@@ -367,7 +426,9 @@ async def test_pipeline_failure_releases_streams_and_slots(monkeypatch, failure)
         async def aclose(self):
             provider.llm_closed.set()
 
-    async def pending_audio(text, voice):
+    provider.metrics = Metrics()
+
+    async def pending_audio(text, voice, **kwargs):
         try:
             provider.tts_started.set()
             if failure == "playback_error":
@@ -395,6 +456,9 @@ async def test_pipeline_failure_releases_streams_and_slots(monkeypatch, failure)
                 assert (await expect(events, "error"))["code"] == "reply_failed"
                 await resp.task
                 assert core.response is None and core.live()
+                if failure == "tts_timeout":
+                    assert core.metrics.counters["tts_failure_segment_timeout"] == 1
+                    assert core.metrics.samples["tts_segment_elapsed"]
             assert provider.llm_closed.is_set() and provider.tts_closed.is_set()
             assert not provider.llm_slots.locked() and not provider.tts_slots.locked()
             assert not resp.turn.heard and resp.task.done()

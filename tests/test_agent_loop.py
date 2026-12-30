@@ -7,7 +7,7 @@ import pytest
 import pytest_asyncio
 
 from agent import (
-    AgentLoop, AgentLoopError, ChatFinishEvent, TextEvent, ToolCallEvent, ToolExecutor,
+    AgentLoop, AgentLoopError, ChatFinishEvent, TextEvent, ToolCallEvent, ToolExecutor, ToolStatus,
     ToolRegistry, ToolResultEvent, ToolSchema, build_registry,
 )
 from agent.prompts import agent_system_prompt
@@ -85,6 +85,56 @@ async def test_text_stream_and_prompt(backend):
     assert requests[0]["enable_thinking"] is False
     assert requests[0]["tool_choice"] == "auto"
     assert requests[0]["tools"] == build_registry().schemas()
+
+
+@pytest.mark.parametrize("agent", [True, False])
+async def test_multiline_sse_and_comments(backend, agent):
+    provider, _, responses = backend
+    responses.append(b"\xef\xbb\xbf: comment\r\nevent: message\r\n"
+                     b'data: {"choices":[{"index":0,\r\n'
+                     b'data: "delta":{"content":"ok"},"finish_reason":"stop"}]}\r\n\r\n' + DONE)
+    if agent:
+        events = [event async for event in provider.chat_events(USER)]
+        assert events == [TextEvent("ok"), ChatFinishEvent("stop")]
+    else:
+        assert [event async for event in provider.chat(USER)] == ["ok"]
+    assert not provider.llm_slots.locked()
+
+
+async def test_sse_multiline_size_limit_and_incomplete_event(backend):
+    provider, _, responses = backend
+    responses.extend([b"data: " + b"x" * 9000 + b"\ndata: " + b"x" * 9000 + b"\n\n",
+                      answer().removesuffix(b"\n")])
+    with pytest.raises(ValueError, match="size limit"):
+        await collect(AgentLoop(provider.chat_events, ToolExecutor(build_registry())))
+    with pytest.raises(ChatStreamError, match="before"):
+        await collect(AgentLoop(provider.chat_events, ToolExecutor(build_registry())))
+    assert not provider.llm_slots.locked()
+
+
+async def test_duplicate_id_in_later_round_rejects_entire_batch(backend):
+    provider, requests, responses = backend
+    responses.extend([tool_response(fragment(0, "a", "calculate", ARGS)),
+                      tool_response(fragment(0, "b", "calculate", ARGS),
+                                    fragment(1, "a", "calculate", ARGS))])
+    executions = {}
+    with pytest.raises(AgentLoopError, match="duplicate_call_id"):
+        await collect(AgentLoop(provider.chat_events, ToolExecutor(build_registry())), executions=executions)
+    assert list(executions) == ["a"] and len(requests) == 2
+    assert not provider.llm_slots.locked()
+
+
+async def test_cancel_before_dispatch_marks_all_unstarted_calls(backend):
+    provider, _, responses = backend
+    responses.append(tool_response(fragment(0, "a", "calculate", ARGS), fragment(1, "b", "calculate", ARGS)))
+    loop = AgentLoop(provider.chat_events, ToolExecutor(build_registry()))
+    executions = {}
+    async with aclosing(loop.run(USER, executions=executions)) as stream:
+        assert isinstance(await anext(stream), ToolCallEvent)
+        assert all(item.status == ToolStatus.PENDING for item in executions.values())
+        assert not provider.llm_slots.locked()
+    assert all(item.status == ToolStatus.CANCELLED for item in executions.values())
+    assert not loop.executor.pending
 
 
 async def test_single_call_and_complete_context(backend):

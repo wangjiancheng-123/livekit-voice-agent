@@ -47,6 +47,10 @@ class Settings:
     asr_timeout: float = 15
     llm_timeout: float = 20
     tts_timeout: float = 20
+    tts_connect_timeout: float = 10
+    tts_first_packet_timeout: float = 20
+    tts_idle_timeout: float = 60
+    tts_retry_budget: float = 20
     vad_on: float = 0.55
     vad_off: float = 0.35
     eot_min: int = 320
@@ -87,7 +91,8 @@ class Settings:
                 and 10 <= self.idle <= 3600):
             raise ValueError("Invalid session capacity or timeout")
         if not all(math.isfinite(v) and 0 < v <= 120 for v in (
-            self.asr_timeout, self.llm_timeout, self.tts_timeout
+            self.asr_timeout, self.llm_timeout, self.tts_timeout, self.tts_connect_timeout,
+            self.tts_first_packet_timeout, self.tts_idle_timeout, self.tts_retry_budget
         )):
             raise ValueError("Provider timeouts must be in (0, 120]")
         if not (0 <= self.vad_off < self.vad_on <= 1 and 128 <= self.eot_min <= self.eot_max <= 3000
@@ -110,6 +115,8 @@ class Settings:
                      tts_url="TTS_URL", tts_model="TTS_MODEL", tts_voice="TTS_VOICE", tts_key="TTS_API_KEY",
                      max_sessions="MAX_SESSIONS", ttl="SESSION_TTL_SECONDS", idle="IDLE_SECONDS",
                      asr_timeout="ASR_TIMEOUT", llm_timeout="LLM_TIMEOUT", tts_timeout="TTS_TIMEOUT",
+                     tts_connect_timeout="TTS_CONNECT_TIMEOUT", tts_first_packet_timeout="TTS_FIRST_PACKET_TIMEOUT",
+                     tts_idle_timeout="TTS_IDLE_TIMEOUT", tts_retry_budget="TTS_RETRY_BUDGET",
                      vad_on="VAD_ON", vad_off="VAD_OFF", eot_min="EOT_MIN_MS",
                      eot_max="EOT_MAX_MS", eot_fixed="EOT_FIXED_MS", barge_in="BARGE_IN")
         defaults = cls()

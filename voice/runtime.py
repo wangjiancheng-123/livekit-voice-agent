@@ -2,8 +2,9 @@ import asyncio
 import secrets
 import time
 from collections import deque
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from livekit import rtc
 
@@ -16,11 +17,15 @@ from .store import Session, Turn
 from .streaming_asr import StreamingASR
 from .turn import MAX_UTTERANCE_FRAMES, TextCommit, TurnDetector, Utterance, interrupt_intent, normalized
 
+if TYPE_CHECKING:
+    from agent import ToolExecution
+
 PLAYBACK_WINDOW = OUTPUT_HZ * 4 // 5
 PARTIAL_FRAMES = 25
 MAX_PARTIAL_FRAMES = 4_000 // FRAME_MS
 MAX_REPLY_CHARS = 1600
 MAX_REPLY_SAMPLES = OUTPUT_HZ * 60
+TASK_CLOSE_TIMEOUT = 1.0
 
 
 @dataclass
@@ -40,6 +45,7 @@ class Response:
     signal: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     transition: str = ""
+    executions: dict[str, "ToolExecution"] = field(default_factory=dict)
 
 
 class Connection:
@@ -109,10 +115,14 @@ class Connection:
 
     async def close(self):
         self.closed.set()
+        self.response = None
         tasks = tuple(self.tasks)
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=TASK_CLOSE_TIMEOUT)
+            if pending:
+                self.metrics.count("connection_close_timeout", len(pending))
 
     async def emit(self, event, *, response=None, guard=None, pcm=b"", **fields):
         if response is not None:
@@ -346,7 +356,9 @@ class Connection:
                 resp.task = self.spawn(self.reply(resp))
 
     async def reply(self, resp):
-        queue = asyncio.Queue(maxsize=3)
+        # A reply contains at most MAX_REPLY_CHARS nonempty parts. Allow the
+        # entire bounded reply to drain from SSE even when playback stalls.
+        queue = asyncio.Queue(maxsize=MAX_REPLY_CHARS)
         try:
             await self.emit("response_start", response=resp, guard=resp)
             async with asyncio.TaskGroup() as pipeline:
@@ -417,7 +429,7 @@ class Connection:
         from agent import TextEvent, ToolCallEvent, ToolResultEvent
         from .agent_speech import AgentSpeech, TRANSITIONS
 
-        speech = AgentSpeech()
+        speech = AgentSpeech(resp.executions)
         started = time.monotonic()
         request = secrets.token_hex(6)
         length = 0
@@ -441,7 +453,7 @@ class Connection:
                     await queue.put((part, time.monotonic()))
 
         async with asyncio.timeout(self.cfg.llm_timeout):
-            async with aclosing(self.agent_loop.run(messages)) as stream:
+            async with aclosing(self.agent_loop.run(messages, executions=resp.executions)) as stream:
                 async for event in stream:
                     if not self.live() or self.response is not resp:
                         return
@@ -451,7 +463,7 @@ class Connection:
                         continue
                     if isinstance(event, ToolResultEvent):
                         self.metrics.count("agent_tool_success" if event.ok else "agent_tool_failure")
-                        speech.tool_ok = event.ok
+                        self.metrics.count("agent_tool_" + event.status.value.lower())
                         continue
                     if not isinstance(event, TextEvent) or not event.text:
                         continue
@@ -471,6 +483,19 @@ class Connection:
             await queue.put(None)
         self.metrics.span("llm_stream", started, resp.trace, request, response_id=resp.id)
 
+    @asynccontextmanager
+    async def segment_deadline(self):
+        started = time.perf_counter()
+        budget = asyncio.timeout(self.cfg.tts_timeout)
+        try:
+            async with budget:
+                yield
+        except Exception as error:
+            self.metrics.tts_failure("segment_timeout" if budget.expired() else "segment", error)
+            raise
+        finally:
+            self.metrics.observe("tts_segment_elapsed", (time.perf_counter() - started) * 1000)
+
     async def synthesize(self, resp, queue):
         segment = 0
         text_offset = 0
@@ -483,7 +508,7 @@ class Connection:
             started = time.monotonic()
             self.metrics.observe("tts_queue", (started - committed) * 1000)
             sent_before = resp.sent
-            async with asyncio.timeout(self.cfg.tts_timeout):
+            async with self.segment_deadline():
                 async with aclosing(self.providers.speech(text)) as stream:
                     async for pcm in stream:
                         if not pcm or len(pcm) > PCM_PACKET_BYTES or len(pcm) % 2:
