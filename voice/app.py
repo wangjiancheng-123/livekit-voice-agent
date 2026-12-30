@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -244,7 +245,8 @@ def create_app(cfg=None):
         except (OSError, TimeoutError):
             raise HTTPException(503, "LiveKit signal port unavailable") from None
         return {"ok": True, "mode": cfg.mode, "playback": cfg.playback_mode, "agent_enabled": cfg.agent_enabled,
-                "eot": "fixed" if cfg.eot_fixed else cfg.eot_mode}
+                "eot": "fixed" if cfg.eot_fixed else cfg.eot_mode,
+                "music_enabled": bool(getattr(request.app.state.voice.providers, "music", None))}
 
     @app.get("/api/metrics")
     async def metrics(request: Request):
@@ -257,6 +259,30 @@ def create_app(cfg=None):
         service = request.app.state.voice
         service.rate_check()
         return await service.open(await checked_body(request, cfg))
+
+    @app.post("/api/music/{task_id}/audio")
+    async def music_audio(task_id: str, request: Request):
+        service = request.app.state.voice
+        service.rate_check()
+        body = await checked_body(request, cfg)
+        client = getattr(service.providers, "music", None)
+        sid, token = body.get("session_id"), body.get("resume_token")
+        if not client or not isinstance(sid, str) or not isinstance(token, str):
+            raise HTTPException(404, "音乐不可用")
+        try:
+            session = service.store.authenticate(sid, token)
+        except PermissionError:
+            raise HTTPException(403, "恢复凭证无效或已过期") from None
+        if session.music.records.get(task_id, {}).get("status") != "succeeded":
+            raise HTTPException(404, "音乐不可用")
+        try:
+            data = await client.audio(session.music, task_id)
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(502, "读取音乐失败") from None
+        if service.store.sessions.get(sid) is not session:
+            raise HTTPException(403, "会话已失效")
+        return Response(data, media_type="audio/wav",
+                        headers={"Content-Disposition": f'attachment; filename="{task_id}.wav"'})
 
     @app.delete("/api/session", status_code=204)
     async def delete(request: Request):

@@ -13,5 +13,18 @@ TOOL_RULES = (
 )
 
 
-def agent_system_prompt() -> str:
-    return f"{SYSTEM_PROMPT}\n{TOOL_RULES}"
+MUSIC_RULES = (
+    "用户明确要求生成原创音乐时调用 generate_music 一次。需要风格、5到30秒的时长及是否纯音乐。"
+    "人声还需要歌词。缺少信息先追问。不能把闲聊、音乐知识问题或仅写歌词的请求当作生成任务。"
+    "询问已有音乐的进度或结果时调用 get_music_task_status 一次，不连续轮询。"
+    "用户明确要求取消音乐任务时必须调用 cancel_music_task，即使任务刚提交也要调用，不能直接说已取消。"
+    "打断语音、询问如何取消或拒绝取消时禁止调用取消工具。"
+    "默认操作当前会话最近一次提交，除非用户指定其他已知任务。禁止猜测任务编号。"
+    "音乐调用单独执行，直接输出工具请求，不说过渡语或结果。由程序根据服务状态播报。"
+    "排队、生成中、取消请求和生成成功不同。禁止编造进度或地址，提交结果未知时先查询，禁止重复提交。"
+)
+
+
+def agent_system_prompt(*, music=False) -> str:
+    prompt = f"{SYSTEM_PROMPT}\n{TOOL_RULES}"
+    return f"{prompt}\n{MUSIC_RULES}" if music else prompt

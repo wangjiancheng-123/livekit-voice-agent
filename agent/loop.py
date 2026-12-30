@@ -41,7 +41,8 @@ class AgentLoop:
     async def run(self, messages: list[dict], *, tool_choice="auto",
                   executions: dict[str, ToolExecution] | None = None) -> AsyncIterator[AgentEvent]:
         executions = {} if executions is None else executions
-        context = [{"role": "system", "content": agent_system_prompt()}, *messages]
+        music = self.executor.registry.get("generate_music") is not None
+        context = [{"role": "system", "content": agent_system_prompt(music=music)}, *messages]
         tools = self.executor.registry.schemas()
         remaining = self.max_total_tokens
         deadline = asyncio.get_running_loop().time() + self.total_timeout

@@ -22,6 +22,7 @@ class ToolExecution:
     wait_cancelled: bool = False
     handler_done: bool = False
     external: bool = False
+    request_id: str | None = None
     external_task: asyncio.Future | None = field(default=None, repr=False)
 
     @property

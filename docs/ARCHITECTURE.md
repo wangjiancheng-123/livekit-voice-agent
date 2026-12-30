@@ -85,6 +85,10 @@ SSE 使用空行分隔事件，同一事件的多行 `data:` 以换行拼接，�
 
 独立的 DNS、TCP、TLS 时间以及首包发送到 ACK 的细分时间来自本地测试探针。浏览器首次回报的是已消费采样位置，无法单独测量扬声器出声时间。
 
+## 异步音乐任务
+
+音乐工具仅在启用 Agent 且配置了本地服务后注册。工具调用使用独立的 HTTP 客户端。会话保留任务索引及私有归属标识，播放历史只保存确认播出的文本。音乐操作在收到首个音乐工具结果后结束当前生成，状态播报由程序生成。详情见[音乐服务与实测](MUSIC.md)。
+
 ## Data Packet v1
 
 Topic 为 `voice.v1`。客户端命令使用 UTF-8 JSON（最大 1024 字节），携带 `v`、`type` 和 `connection_version`。音频反馈包括 `playback_progress` 和 `playback_end`，使用 `response_id`、累计源端域采样数 `samples` 和累计 `underruns`。重复、倒退、超范围、跨房间和过期响应的 ACK 都会被忽略或拒绝。控制命令按参与者每秒最多 35 条。
@@ -97,6 +101,7 @@ Topic 为 `voice.v1`。客户端命令使用 UTF-8 JSON（最大 1024 字节）�
 | `speech_start`、`speech_end`、`speech_ignored` | 输入编号和状态，长输入结束时包含 `limit` |
 | `asr_partial`、`asr_final` | 文本和识别请求 ID，正式输入带话轮 ID |
 | `response_start`、`llm_delta` | 新回复代次、增量文本 |
+| `music_task` | 当前回复的任务编号、服务状态、阶段和可用结果。客户端仅在成功时提供下载按钮 |
 | `tts_audio` | 递增的 `seq/chunk_id`、`segment_id`、Unicode 字符区间 `text_span`、回复内起始采样位置、样本数、PCM16LE 单声道 24kHz |
 | `pause_audio`、`resume_audio`、`stop_audio` | 操作当前回复，暂停保留待放采样，停止丢弃 |
 | `tts_end`、`response_done` | 前者表示所有采样已发送，后者表示服务端已收到浏览器完整播放确认 |

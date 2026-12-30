@@ -9,6 +9,7 @@ import pytest
 from voice import edge_speech
 from voice.config import Settings
 from voice.metrics import Metrics
+from voice.providers import Real
 
 
 @pytest.fixture
@@ -138,3 +139,20 @@ def test_edge_does_not_require_a_tts_key(tmp_path):
     assert config.tts_provider == "edge"
     with pytest.raises(ValueError, match="TTS_API_KEY"):
         replace(config, tts_provider="openai")
+
+
+async def test_real_provider_passes_service_metrics_to_edge(monkeypatch):
+    metrics = Metrics()
+    monkeypatch.setattr(Real, "load_whisper", staticmethod(lambda settings, metrics: None))
+
+    async def speech(text, voice, **options):
+        assert options["metrics"] is metrics
+        yield bytes(2880)
+
+    monkeypatch.setattr("voice.providers.edge_pcm", speech)
+    provider = Real(Settings(), metrics)
+    try:
+        assert [part async for part in provider.speech("test")] == [bytes(2880)]
+        assert metrics.samples["tts_slot_wait"]
+    finally:
+        await provider.close()

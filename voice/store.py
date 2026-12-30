@@ -4,6 +4,8 @@ import secrets
 import time
 from dataclasses import dataclass, field
 
+from agent.music import MusicLedger
+
 MAX_HISTORY_CHARS = 3200
 
 
@@ -27,6 +29,7 @@ class Session:
     turns: list[Turn] = field(default_factory=list)
     turn_index: int = 0
     response_index: int = 0
+    music: MusicLedger = field(default_factory=MusicLedger, repr=False)
 
     def add_turn(self, text: str) -> Turn:
         self.turn_index += 1

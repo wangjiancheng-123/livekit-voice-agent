@@ -185,6 +185,7 @@ class WhisperWorker:
 class Real:
     def __init__(self, settings: Settings, metrics: Metrics):
         self.settings = settings
+        self.metrics = metrics
         self.paraformer = None
         self.whisper = None
         if settings.asr_provider == "paraformer":
@@ -195,6 +196,11 @@ class Real:
                                       limits=httpx.Limits(max_connections=8, max_keepalive_connections=4))
         self.llm_slots = asyncio.Semaphore(3)
         self.tts_slots = asyncio.Semaphore(3)
+        self.music = None
+        if settings.agent_enabled and settings.music_service_url:
+            from agent.music import MusicClient
+
+            self.music = MusicClient(settings.music_service_url)
 
     @staticmethod
     def load_whisper(settings: Settings, metrics: Metrics):
@@ -281,6 +287,8 @@ class Real:
                     yield chunk
 
     async def close(self):
+        if self.music is not None:
+            await self.music.close()
         await self.http.aclose()
         if self.paraformer is not None:
             await self.paraformer.close()

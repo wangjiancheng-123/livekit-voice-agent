@@ -35,6 +35,7 @@ class Settings:
     llm_model: str = DEFAULT_LLM_MODEL
     llm_key: str = field(default="", repr=False)
     agent_enabled: bool = False
+    music_service_url: str = ""
     tts_provider: str = "edge"
     edge_voice: str = "zh-CN-XiaoxiaoNeural"
     tts_url: str = "https://api.openai.com/v1"
@@ -59,6 +60,14 @@ class Settings:
     barge_in: bool = True
 
     def __post_init__(self):
+        if self.music_service_url:
+            if self.mode == "real" and self.asr_provider == "paraformer" and self.paraformer_device != "cpu":
+                raise ValueError("Set PARAFORMER_DEVICE=cpu when enabling the music service")
+            music = urlsplit(self.music_service_url)
+            if (music.scheme != "http" or music.hostname not in {"127.0.0.1", "localhost", "::1"}
+                    or music.username is not None or music.path not in ("", "/")
+                    or music.query or music.fragment or not music.port):
+                raise ValueError("MUSIC_SERVICE_URL requires a loopback HTTP origin with a port")
         origin = urlsplit(self.origin)
         lk = urlsplit(self.lk_url)
         if (origin.scheme not in {"http", "https"} or not origin.hostname
@@ -111,6 +120,7 @@ class Settings:
                      whisper_compute="WHISPER_COMPUTE", whisper_language="WHISPER_LANGUAGE",
                      llm_url="LLM_URL", llm_model="LLM_MODEL", llm_key="LLM_API_KEY",
                      agent_enabled="AGENT_ENABLED",
+                     music_service_url="MUSIC_SERVICE_URL",
                      tts_provider="TTS_PROVIDER", edge_voice="EDGE_TTS_VOICE",
                      tts_url="TTS_URL", tts_model="TTS_MODEL", tts_voice="TTS_VOICE", tts_key="TTS_API_KEY",
                      max_sessions="MAX_SESSIONS", ttl="SESSION_TTL_SECONDS", idle="IDLE_SECONDS",

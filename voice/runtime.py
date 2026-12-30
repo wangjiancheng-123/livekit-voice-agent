@@ -63,7 +63,12 @@ class Connection:
         if cfg.agent_enabled:
             from agent import AgentLoop, ToolExecutor, build_registry
 
-            self.agent_loop = AgentLoop(providers.chat_events, ToolExecutor(build_registry()),
+            registry = build_registry()
+            if getattr(providers, "music", None) is not None:
+                from agent.music import register_music
+
+                register_music(registry, providers.music, session.music)
+            self.agent_loop = AgentLoop(providers.chat_events, ToolExecutor(registry),
                                         total_timeout=cfg.llm_timeout)
         self.tasks = set()
         self.writer = asyncio.Lock()
@@ -427,6 +432,7 @@ class Connection:
 
     async def generate_agent(self, resp, queue):
         from agent import TextEvent, ToolCallEvent, ToolResultEvent
+        from agent.music import MUSIC_TOOLS, NOTICES, wants_cancellation
         from .agent_speech import AgentSpeech, TRANSITIONS
 
         speech = AgentSpeech(resp.executions)
@@ -435,6 +441,7 @@ class Connection:
         length = 0
         previous = None
         messages = self.session.messages()
+        cancel_requested = getattr(self.providers, "music", None) is not None and wants_cancellation(resp.turn.user)
         first_part = True
 
         async def submit(parts):
@@ -459,11 +466,36 @@ class Connection:
                         return
                     if isinstance(event, ToolCallEvent):
                         self.metrics.count("agent_tool_calls")
+                        if event.name == "cancel_music_task" and not wants_cancellation(resp.turn.user):
+                            await submit(["请明确告诉我是否要取消音乐任务。"])
+                            await queue.put(None)
+                            return
                         await submit(speech.tool_boundary())
                         continue
                     if isinstance(event, ToolResultEvent):
                         self.metrics.count("agent_tool_success" if event.ok else "agent_tool_failure")
                         self.metrics.count("agent_tool_" + event.status.value.lower())
+                        if event.name in MUSIC_TOOLS:
+                            # End this turn after one operation. The model cannot
+                            # invent the final state or start a follow-up poll.
+                            result = event.result or {}
+                            status = result.get("status", "unknown")
+                            notice = NOTICES[status]
+                            if result.get("progress") == "loading_model":
+                                notice = "音乐任务正在加载模型。"
+                            if not event.ok and event.error.code == "invalid_arguments":
+                                notice = event.error.message
+                            if result.get("rejected"):
+                                notice = "音乐服务未接受提交，请检查参数或稍后再试。"
+                            task_id = result.get("task_id") or resp.executions[event.call_id].request_id
+                            if task_id:
+                                await self.emit("music_task", response=resp, guard=resp,
+                                                task_id=task_id, status=status,
+                                                progress=result.get("progress", status),
+                                                result=result.get("result"))
+                            await submit([notice])
+                            await queue.put(None)
+                            return
                         continue
                     if not isinstance(event, TextEvent) or not event.text:
                         continue
@@ -476,10 +508,14 @@ class Connection:
                     length += len(event.text)
                     if length > MAX_REPLY_CHARS:
                         raise ValueError("reply exceeds text limit")
-                    await submit(speech.feed(event.text, low_buffer=resp.sent - resp.played < OUTPUT_HZ // 3))
+                    if not cancel_requested:
+                        await submit(speech.feed(event.text, low_buffer=resp.sent - resp.played < OUTPUT_HZ // 3))
             if not self.live() or self.response is not resp:
                 return
-            await submit(speech.finish())
+            if cancel_requested:
+                await submit(["尚未发送取消请求，请再明确一下要取消的音乐任务。"])
+            else:
+                await submit(speech.finish())
             await queue.put(None)
         self.metrics.span("llm_stream", started, resp.trace, request, response_id=resp.id)
 

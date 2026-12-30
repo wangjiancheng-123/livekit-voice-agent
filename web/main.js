@@ -85,6 +85,27 @@ async function flush(link) {
   }
 }
 
+async function downloadMusic(link, taskId, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/music/' + taskId + '/audio', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + byId('key').value },
+      body: JSON.stringify(resumeData()), signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok || link !== engine) throw new Error();
+    const url = URL.createObjectURL(await response.blob());
+    const anchor = document.createElement('a');
+    anchor.download = taskId + '.wav';
+    anchor.href = url;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch {
+    if (link === engine) error.textContent = '音乐下载失败，请重新查询任务状态。';
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function onPacket(link, raw, participant, topic) {
   if (engine !== link || topic !== TOPIC || participant?.identity !== link.invite.agent_identity) return;
   try {
@@ -119,6 +140,20 @@ function onPacket(link, raw, participant, topic) {
         if (link.invite.playback === 'webrtc') link.audio.muted = false;
         else player.port.postMessage({ type: 'reset', id: event.response_id });
         break;
+      case 'music_task': {
+        if (!/^[a-f0-9]{32}$/.test(event.task_id)) break;
+        link.line ??= addMessage('assistant', '');
+        const info = document.createElement('small');
+        info.textContent = '任务 ' + event.task_id;
+        link.line.after(info);
+        if (event.status === 'succeeded' && event.result) {
+          const button = document.createElement('button');
+          button.textContent = '下载 WAV';
+          button.onclick = () => downloadMusic(link, event.task_id, button);
+          info.after(button);
+        }
+        break;
+      }
       case 'llm_delta':
         link.line ??= addMessage('assistant', '');
         link.line.textContent += event.text;
