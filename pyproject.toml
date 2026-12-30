@@ -8,10 +8,12 @@ dependencies = [
   "edge-tts==7.4.2",
   "fastapi==0.123.0",
   "httpx==0.28.1",
+  "jsonschema==4.25.1",
   "livekit==1.2.1",
   "livekit-api==2.0.1",
   "livekit-local-inference==0.3.2; python_version >= '3.12'",
   "python-dotenv==1.2.1",
+  "tzdata>=2025.2; sys_platform == 'win32'",
   "uvicorn==0.38.0",
 ]
 
