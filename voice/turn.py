@@ -75,6 +75,9 @@ class Utterance:
     tail_energy: float = 0
     tail_pitch: int | None = None
     previous_pitch: int | None = None
+    end_probability: float | None = None
+    end_threshold: float = 0.0
+    preroll_frames: int = 0
 
     @property
     def voiced_ms(self):
@@ -98,6 +101,8 @@ class TurnDetector:
         text = item.partial.strip()
         if INCOMPLETE.search(text):
             target += 410
+        elif item.end_probability is not None:
+            return cfg.eot_max if item.end_probability < item.end_threshold else cfg.eot_min
         elif text.endswith(("。", "？", "！", "?", "!")) or (
             item.stable and len(normalized(text)) >= 5
         ):
@@ -119,6 +124,7 @@ class TurnDetector:
                 return None, None
             self.sequence += 1
             self.current = Utterance(self.sequence, now, overlap, list(self.preroll), self.onset)
+            self.current.preroll_frames = len(self.preroll) - self.onset
             self.preroll.clear()
             return "speech_start", self.current
 
@@ -130,6 +136,7 @@ class TurnDetector:
                     item.previous_pitch = pitch(item.frames[-6])
             item.silence += 1
         else:
+            item.end_probability = None
             if 3 <= item.silence and score >= self.settings.vad_on:
                 self.pause_ema = 0.8 * self.pause_ema + 0.2 * item.silence * FRAME_MS
             item.silence = 0

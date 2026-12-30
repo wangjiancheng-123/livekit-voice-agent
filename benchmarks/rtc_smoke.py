@@ -21,6 +21,24 @@ class Client:
         self.events = asyncio.Queue(maxsize=256)
         self.room.on("data_received", self.receive)
         self.source = None
+        self.first_audio = None
+        self.audio_task = None
+        self.room.on("track_subscribed", self.subscribe)
+
+    def subscribe(self, track, publication, participant):
+        if participant.identity == self.invite["agent_identity"] and track.kind == rtc.TrackKind.KIND_AUDIO:
+            self.audio_task = asyncio.create_task(self.listen(track))
+
+    async def listen(self, track):
+        stream = rtc.AudioStream(track, sample_rate=24000, num_channels=1, capacity=32)
+        try:
+            async for event in stream:
+                samples = array("h", event.frame.data.tobytes())
+                if max(map(abs, samples), default=0) > 900:
+                    self.first_audio = time.perf_counter()
+                    break
+        finally:
+            await stream.aclose()
 
     def receive(self, packet):
         if (packet.topic != TOPIC or packet.participant is None
@@ -92,9 +110,17 @@ class Client:
                     assert samples == event["samples"] and samples > 0
                     await self.command("playback_end", response_id=response, samples=samples)
                 elif kind == "response_done":
+                    if self.invite.get("playback") == "webrtc":
+                        assert self.audio_task is not None
+                        await self.audio_task
+                        assert self.first_audio is not None
+                        return self.first_audio
                     return first_audio
 
     async def close(self):
+        if self.audio_task:
+            self.audio_task.cancel()
+            await asyncio.gather(self.audio_task, return_exceptions=True)
         await self.room.disconnect()
         if self.source:
             await self.source.aclose()
@@ -152,7 +178,7 @@ async def main(args):
         health.raise_for_status()
         assert health.json()["mode"] == "demo", "Run against demo mode"
         await one(http, verify_resume=True)
-        print("Actual LiveKit smoke: microphone track, PCM data, playback ACK, reconnect, history and auth passed")
+        print("LiveKit smoke passed:", health.json().get("playback"), "audio, reconnect, history and auth")
         for count in args.concurrency:
             start = time.perf_counter()
             results = await asyncio.gather(*(one(http) for _ in range(count)), return_exceptions=True)

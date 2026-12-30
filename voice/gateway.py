@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from livekit import api, rtc
 
-from .config import INPUT_HZ
+from .config import INPUT_HZ, OUTPUT_HZ
 from .protocol import TOPIC, decode_control
 from .runtime import Connection
 from .turn import Framer
@@ -37,14 +37,15 @@ class ReceiveLimit(rtc.FrameProcessor[rtc.AudioFrame]):
 
 
 def jwt(settings, room, identity, *, microphone=False):
+    native = settings.playback_mode == "webrtc"
     return (
         api.AccessToken(settings.lk_key, settings.lk_secret)
         .with_identity(identity)
         .with_ttl(timedelta(minutes=5))
         .with_grants(api.VideoGrants(
-            room_join=True, room=room, can_publish=microphone,
-            can_publish_sources=["microphone"] if microphone else None,
-            can_subscribe=not microphone, can_publish_data=True,
+            room_join=True, room=room, can_publish=microphone or native,
+            can_publish_sources=["microphone"] if microphone or native else None,
+            can_subscribe=not microphone or native, can_publish_data=True,
         ))
         .to_jwt()
     )
@@ -55,6 +56,7 @@ class LiveKitGateway:
         self.cfg, self.metrics = cfg, metrics
         self.room = rtc.Room()
         self.core = Connection(cfg, session, providers, metrics, self.send)
+        self.output_track = None
         self.room_name = f"voice-{self.core.id}"
         self.user = f"user-{self.core.id}"
         self.agent = f"assistant-{self.core.id}"
@@ -82,6 +84,12 @@ class LiveKitGateway:
         ))
         async with asyncio.timeout(9):
             await self.connect_task
+            if self.core.live() and self.cfg.playback_mode == "webrtc":
+                source = rtc.AudioSource(OUTPUT_HZ, 1, queue_size_ms=100)
+                self.core.audio_output = source
+                self.output_track = rtc.LocalAudioTrack.create_audio_track("assistant", source)
+                await self.room.local_participant.publish_track(
+                    self.output_track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
         if self.core.live():
             self.core.start()
 
@@ -90,6 +98,8 @@ class LiveKitGateway:
             "url": self.cfg.lk_url,
             "token": jwt(self.cfg, self.room_name, self.user, microphone=True),
             "agent_identity": self.agent,
+            "playback": self.cfg.playback_mode,
+            "eot": "fixed" if self.cfg.eot_fixed else self.cfg.eot_mode,
             "session_id": self.core.session.id,
             "connection_id": self.core.id,
             "connection_version": self.core.version,
@@ -169,6 +179,8 @@ class LiveKitGateway:
             await asyncio.gather(self.connect_task, return_exceptions=True)
         try:
             await self.core.close()
+            if self.core.audio_output is not None:
+                await self.core.audio_output.aclose()
         finally:
             try:
                 async with asyncio.timeout(5):

@@ -53,6 +53,84 @@ def test_eot_clamps_and_learns_only_in_turn():
     assert detector.current is None and detector.pause_ema == pause_ema
 
 
+@pytest.mark.asyncio
+async def test_hybrid_endpoint_discards_predictions_after_speech_resumes(monkeypatch):
+    import threading
+
+    pytest.importorskip("livekit.local_inference")
+    started = threading.Event()
+    release = threading.Event()
+
+    def predict(pcm, samples):
+        started.set()
+        release.wait(2)
+        return 0.99
+
+    monkeypatch.setattr("voice.endpoint.predict", predict)
+    core, events = make_core(BlockingFinal(), eot_mode="hybrid")
+    try:
+        core.start()
+        core.control(Command("hello"))
+        await expect(events, "session_ready")
+        for frame in [FRAME] * 6 + [bytes(FRAME_BYTES)] * 7:
+            core.add_frame(frame)
+        assert await asyncio.to_thread(started.wait, 2)
+        item = core.detector.current
+        prediction = core.endpoint.task
+        core.add_frame(FRAME)
+        await asyncio.wait_for(asyncio.gather(prediction, return_exceptions=True), 2)
+        assert prediction.cancelled() and item.end_probability is None
+        item.end_probability, item.end_threshold = 0.1, 0.29
+        assert core.detector.threshold(item) == core.cfg.eot_max
+        item.end_probability = 0.95
+        assert core.detector.threshold(item) == core.cfg.eot_min
+        item.partial = "因为"
+        assert core.detector.threshold(item) > core.cfg.eot_min
+    finally:
+        release.set()
+        await core.close()
+
+
+@pytest.mark.asyncio
+async def test_track_pause_resume_and_cancel_discards_unplayed_segment():
+    class TrackOutput:
+        def __init__(self):
+            self.frames = asyncio.Queue()
+            self.cleared = False
+
+        async def capture_frame(self, frame):
+            self.frames.put_nowait(frame)
+
+        async def wait_for_playout(self):
+            await asyncio.Event().wait()
+
+        def clear_queue(self):
+            self.cleared = True
+
+    core, events = make_core(playback_mode="webrtc")
+    core.audio_output = TrackOutput()
+    turn = core.session.add_turn("测试")
+    resp = core.response = Response(1, turn, "trace", 0)
+    queue = asyncio.Queue()
+    queue.put_nowait(("这是要播放的内容。", 0))
+    resp.task = core.spawn(core.synthesize(resp, queue))
+    try:
+        await asyncio.wait_for(core.audio_output.frames.get(), 2)
+        await core.pause(Utterance(1, 0, True, [], 4), resp)
+        await expect(events, "pause_audio")
+        await asyncio.sleep(0.04)
+        assert core.audio_output.frames.empty()
+        core.control(Command("playback_progress", 1, resp.sent))
+        assert resp.played == 0
+        await core.resume(resp)
+        await asyncio.wait_for(core.audio_output.frames.get(), 2)
+        await core.stop_response("barge_in")
+        assert core.audio_output.cleared and not turn.heard
+        await expect(events, "stop_audio")
+    finally:
+        await core.close()
+
+
 def test_tts_boundaries_leave_decimal_date_and_url_intact():
     splitter = TextCommit()
     assert not list(splitter.feed("预计费用是123"))

@@ -96,6 +96,10 @@ try {
   }
   await evaluate('window.sendTestVoice()');
   await waitFor(() => evaluate('document.querySelectorAll("#messages li").length === 2'));
+  const native = await evaluate('document.querySelector("#mode").textContent.includes("WebRTC")');
+  if (native) {
+    await waitFor(() => evaluate('!!document.querySelector("audio")?.srcObject && !document.querySelector("audio").paused'));
+  }
   await waitFor(async () => {
     const data = await (await fetch(origin + '/api/metrics')).json();
     return data.counters.response_complete && data.counters.played_segments_committed;
@@ -107,7 +111,8 @@ try {
   assert.equal(await evaluate('document.querySelectorAll("#messages li").length'), 2);
   await evaluate('document.querySelector("#forget").click()');
   await waitFor(() => evaluate('document.querySelectorAll("#messages li").length === 0'));
-  console.log('Edge headless: room, injected microphone, AudioWorklet ACK, reconnect and deletion passed');
+  console.log('Edge headless: room, injected microphone,', native ? 'WebRTC audio' : 'AudioWorklet ACK',
+    'reconnect and deletion passed');
 } finally {
   socket?.close();
   browser.kill();

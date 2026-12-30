@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import Settings
+from .endpoint import predict
 from .gateway import LiveKitGateway
 from .metrics import Metrics
 from .providers import Demo, Real, silero
@@ -161,6 +162,8 @@ def create_app(cfg=None):
     @asynccontextmanager
     async def lifespan(app):
         logging.getLogger("uvicorn.error.voice").setLevel(logging.INFO)
+        if cfg.eot_mode == "hybrid" and not cfg.eot_fixed:
+            await asyncio.to_thread(predict, bytes(32000), 16000)
         app.state.voice = service = Service(cfg)
         service.reaper = asyncio.create_task(service.reap())
         try:
@@ -212,7 +215,8 @@ def create_app(cfg=None):
                 await writer.wait_closed()
         except (OSError, TimeoutError):
             raise HTTPException(503, "LiveKit signal port unavailable") from None
-        return {"ok": True, "mode": cfg.mode}
+        return {"ok": True, "mode": cfg.mode, "playback": cfg.playback_mode,
+                "eot": "fixed" if cfg.eot_fixed else cfg.eot_mode}
 
     @app.get("/api/metrics")
     async def metrics(request: Request):

@@ -97,16 +97,17 @@ function onPacket(link, raw, participant, topic) {
       case 'session_ready':
         if (link.ready) break;
         link.ready = true;
-        clearTimeout(link.handshake);
         clearInterval(link.helloRetry);
         if (!messages.childElementCount) {
           for (const item of event.history) addMessage(item.role, item.content);
         }
         hint.textContent = event.resumed ? '会话已恢复，可以继续说话。' : '已连接，可以直接说话。';
-        void enableMic(link);
+        if (link.invite.playback !== 'webrtc' || link.audio) void enableMic(link);
         break;
       case 'speech_start': hint.textContent = '正在听…'; break;
-      case 'speech_end': hint.textContent = event.limit ? '已达到单次输入时长上限，正在识别。' : '正在识别…'; break;
+      case 'speech_end':
+        hint.textContent = event.limit ? '已达到单次输入时长上限，正在识别。' : '正在识别…';
+        break;
       case 'speech_ignored': hint.textContent = '可以继续说话。'; break;
       case 'asr_partial': hint.textContent = event.text; break;
       case 'asr_final': addMessage('user', event.text); hint.textContent = '正在生成回复…'; break;
@@ -115,7 +116,8 @@ function onPacket(link, raw, participant, topic) {
         error.textContent = '';
         link.activeResponse = event.response_id;
         link.line = null;
-        player.port.postMessage({ type: 'reset', id: event.response_id });
+        if (link.invite.playback === 'webrtc') link.audio.muted = false;
+        else player.port.postMessage({ type: 'reset', id: event.response_id });
         break;
       case 'llm_delta':
         link.line ??= addMessage('assistant', '');
@@ -127,10 +129,17 @@ function onPacket(link, raw, participant, topic) {
           player.port.postMessage({ type: 'audio', id: event.response_id, audio }, [audio.buffer]);
         }
         break;
-      case 'pause_audio': player.port.postMessage({ type: 'pause', id: event.response_id }); break;
-      case 'resume_audio': player.port.postMessage({ type: 'resume', id: event.response_id }); break;
+      case 'pause_audio':
+        hint.textContent = '已暂停，正在判断是否打断…';
+        if (link.invite.playback !== 'webrtc') player.port.postMessage({ type: 'pause', id: event.response_id });
+        break;
+      case 'resume_audio':
+        hint.textContent = '继续播放';
+        if (link.invite.playback !== 'webrtc') player.port.postMessage({ type: 'resume', id: event.response_id });
+        break;
       case 'stop_audio':
-        player.port.postMessage({ type: 'stop', id: event.response_id });
+        if (link.invite.playback === 'webrtc') link.audio.muted = true;
+        else player?.port.postMessage({ type: 'stop', id: event.response_id });
         if (link.line) link.line.closest('li').firstElementChild.textContent = '助手（播放中断）';
         link.activeResponse = 0;
         break;
@@ -151,13 +160,16 @@ function onPacket(link, raw, participant, topic) {
     }
   } catch (failure) {
     error.textContent = failure.message;
-    player.port.postMessage({ type: 'reset', id: 0 });
+    player?.port.postMessage({ type: 'reset', id: 0 });
     control(link, { type: 'playback_error' });
     scheduleReconnect(link);
   }
 }
 
 async function enableMic(link) {
+  if (link.publishing || engine !== link) return;
+  link.publishing = true;
+  clearTimeout(link.handshake);
   try {
     await link.room.localParticipant.publishTrack(link.mic, { source: Track.Source.Microphone });
     if (engine !== link) return;
@@ -181,6 +193,9 @@ function release(link) {
   clearInterval(link.helloRetry);
   clearInterval(link.ping);
   player?.port.postMessage({ type: 'reset', id: 0 });
+  link.track?.detach();
+  link.audio?.remove();
+  byId('enable-audio').hidden = true;
   link.mic?.stop();
   void link.room.disconnect();
 }
@@ -213,10 +228,40 @@ async function open(generation) {
       session_id: invite.session_id, resume_token: invite.resume_token,
     }));
     byId('forget').disabled = false;
-    byId('mode').textContent = invite.mode === 'demo' ? '演示模式 · 提示音' : '模型模式';
+    const native = invite.playback === 'webrtc';
+    if (!native && !player) {
+      await context.audioWorklet.addModule(workletUrl);
+      if (!wanted || generation !== operation) return;
+      player = new AudioWorkletNode(context, 'voice-player', { outputChannelCount: [1] });
+      player.connect(context.destination);
+      player.port.onmessage = ({ data }) => {
+        const link = engine;
+        if (link && (data.type === 'playback_error' || link.activeResponse === data.response_id)) control(link, data);
+      };
+    }
+    const endpoint = { hybrid: 'LiveKit 尾点', fixed: '固定尾点', rules: '规则尾点' }[invite.eot];
+    byId('mode').textContent = [invite.mode === 'demo' ? '演示模式' : '模型模式',
+      endpoint, native ? 'WebRTC' : 'AudioWorklet'].filter(Boolean).join(' · ');
     const room = new Room();
     const link = { room, invite, sequence: new Sequence(), commands: [], activeResponse: 0 };
     engine = link;
+    if (native) {
+      room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+        if (engine === link) byId('enable-audio').hidden = room.canPlaybackAudio;
+      });
+      room.on(RoomEvent.TrackSubscribed, (track, _publication, participant) => {
+        if (engine !== link || participant.identity !== invite.agent_identity || track.kind !== Track.Kind.Audio) return;
+        link.track = track;
+        link.audio = track.attach();
+        link.audio.autoplay = true;
+        document.body.append(link.audio);
+        if (link.ready) void enableMic(link);
+      });
+      room.on(RoomEvent.TrackUnsubscribed, track => {
+        if (engine === link && track === link.track) scheduleReconnect(link);
+      });
+      void room.startAudio().catch(() => { if (engine === link) byId('enable-audio').hidden = false; });
+    }
     room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => onPacket(link, payload, participant, topic));
     room.on(RoomEvent.Disconnected, () => scheduleReconnect(link));
     room.on(RoomEvent.Reconnecting, () => scheduleReconnect(link));
@@ -239,7 +284,7 @@ async function open(generation) {
       return;
     }
     await room.connect(invite.url, invite.token, {
-      autoSubscribe: false, peerConnectionTimeout: 8000, websocketTimeout: 5000, maxRetries: 0,
+      autoSubscribe: native, peerConnectionTimeout: 8000, websocketTimeout: 5000, maxRetries: 0,
     });
     if (engine !== link) return;
     control(link, { type: 'hello' });
@@ -271,15 +316,6 @@ byId('connect').onclick = async () => {
     if (!window.isSecureContext || !navigator.mediaDevices) throw new Error('请通过 localhost 或 HTTPS 打开。');
     context ??= new AudioContext({ latencyHint: 'interactive' });
     await context.resume();
-    if (!player) {
-      await context.audioWorklet.addModule(workletUrl);
-      player = new AudioWorkletNode(context, 'voice-player', { outputChannelCount: [1] });
-      player.connect(context.destination);
-      player.port.onmessage = ({ data }) => {
-        const link = engine;
-        if (link && (data.type === 'playback_error' || link.activeResponse === data.response_id)) control(link, data);
-      };
-    }
     if (wanted && generation === operation) await open(generation);
   } catch (failure) {
     error.textContent = failure.message;
@@ -287,6 +323,10 @@ byId('connect').onclick = async () => {
   }
 };
 byId('disconnect').onclick = disconnect;
+byId('enable-audio').onclick = async () => {
+  try { await engine?.room.startAudio(); }
+  catch (failure) { error.textContent = failure.message; }
+};
 byId('forget').onclick = async () => {
   const resume = resumeData();
   disconnect();

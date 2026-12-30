@@ -5,7 +5,10 @@ from collections import deque
 from contextlib import aclosing
 from dataclasses import dataclass, field
 
+from livekit import rtc
+
 from .config import FRAME_MS, OUTPUT_HZ, Settings
+from .endpoint import LiveKitEndpoint
 from .metrics import Metrics, log
 from .protocol import MAX_DELTA, PROTOCOL, Command, encode
 from .providers import LLMHTTPError, PCM_PACKET_BYTES, Providers
@@ -46,6 +49,8 @@ class Connection:
         self.frames = asyncio.Queue(maxsize=25)
         self.finals = asyncio.Queue(maxsize=2)
         self.detector = TurnDetector(cfg)
+        self.endpoint = LiveKitEndpoint(self) if cfg.eot_mode == "hybrid" and not cfg.eot_fixed else None
+        self.audio_output = None
         self.vad = providers.vad()
         self.tasks = set()
         self.writer = asyncio.Lock()
@@ -127,7 +132,8 @@ class Connection:
         elif command.type == "playback_error":
             self.fail("playback_error")
         elif command.type.startswith("playback_"):
-            self.ack(command)
+            if self.audio_output is None:
+                self.ack(command)
 
     async def hello(self):
         history = [{"role": item["role"], "content": item["content"][:600]}
@@ -167,12 +173,16 @@ class Connection:
             event, item = self.detector.feed(frame, score, now, self.response is not None)
             if item is None:
                 continue
+            if self.endpoint is not None:
+                self.endpoint.update(item, event)
             if event == "speech_start":
                 self.overlap_response = self.response
                 self.partial_frame = 0
                 self.asr_stream = self.providers.open_asr()
                 await self.emit(event, utterance_id=item.id)
             if event == "speech_end":
+                self.metrics.observe("eot_silence", item.silence * FRAME_MS)
+                self.metrics.count("eot_model_used" if item.end_probability is not None else "eot_rules_used")
                 stream = self.asr_stream
                 pending = self.partial_task if stream is not None else None
                 final_offset = self.partial_frame if stream is not None else 0
@@ -192,7 +202,8 @@ class Connection:
                 limit = len(item.frames) >= MAX_UTTERANCE_FRAMES
                 if limit:
                     self.metrics.count("utterance_limit")
-                await self.emit(event, utterance_id=item.id, limit=limit)
+                await self.emit(event, utterance_id=item.id, limit=limit, silence_ms=item.silence * FRAME_MS,
+                                end_probability=item.end_probability)
                 continue
             if (item.overlap and self.cfg.barge_in and not item.paused
                     and not item.confirmed and item.voiced_ms >= 128):
@@ -254,6 +265,7 @@ class Connection:
     async def resume(self, resp):
         if resp is not None and self.response is resp and resp.state == "paused":
             resp.state = "playing"
+            resp.signal.set()
             self.metrics.count("playback_resume")
             await self.emit("resume_audio", response=resp, guard=resp)
 
@@ -263,6 +275,8 @@ class Connection:
             return
         self.response = None
         resp.state = "cancelled"
+        if self.audio_output is not None:
+            self.audio_output.clear_queue()
         if resp.task is not asyncio.current_task() and resp.task:
             resp.task.cancel()
         if self.pause_task and self.pause_task is not asyncio.current_task():
@@ -329,16 +343,18 @@ class Connection:
             if not resp.sent:
                 raise ValueError("no audio produced")
             resp.complete = True
-            await self.emit("tts_end", response=resp, guard=resp, samples=resp.sent)
-            async with asyncio.timeout(12):
-                while not resp.browser_ended:
-                    resp.signal.clear()
-                    await resp.signal.wait()
+            if self.audio_output is None:
+                await self.emit("tts_end", response=resp, guard=resp, samples=resp.sent)
+                async with asyncio.timeout(12):
+                    while not resp.browser_ended:
+                        resp.signal.clear()
+                        await resp.signal.wait()
             if self.response is resp and self.live():
                 self.response = None
                 resp.state = "done"
                 self.metrics.count("response_complete")
-                self.metrics.observe("turn_to_playback_end_ack", (time.monotonic() - resp.started) * 1000)
+                metric = "turn_to_playback_end_ack" if self.audio_output is None else "turn_to_track_drained"
+                self.metrics.observe(metric, (time.monotonic() - resp.started) * 1000)
                 await self.emit("response_done", response=resp)
         except Exception as error:
             if self.response is resp and self.live():
@@ -405,7 +421,8 @@ class Connection:
                         if resp.sent + samples > MAX_REPLY_SAMPLES:
                             raise ValueError("reply exceeds audio limit")
                         async with asyncio.timeout(5):
-                            while resp.sent + samples - resp.played > PLAYBACK_WINDOW:
+                            while (resp.state == "paused" if self.audio_output is not None
+                                   else resp.sent + samples - resp.played > PLAYBACK_WINDOW):
                                 resp.signal.clear()
                                 await resp.signal.wait()
                         if not self.live() or self.response is not resp:
@@ -413,6 +430,14 @@ class Connection:
                         if resp.state == "generating":
                             resp.state = "playing"
                         start = resp.sent
+                        if self.audio_output is not None:
+                            await self.audio_output.capture_frame(rtc.AudioFrame(pcm, OUTPUT_HZ, 1, samples))
+                            if not self.live() or self.response is not resp:
+                                return
+                            if not start:
+                                self.metrics.observe("turn_to_first_track_frame", (time.monotonic() - resp.started) * 1000)
+                            resp.sent += samples
+                            continue
                         resp.sent += samples
                         resp.seq += 1
                         await self.emit("tts_audio", response=resp, guard=resp, pcm=pcm, request_id=request,
@@ -422,5 +447,11 @@ class Connection:
             if resp.sent == sent_before:
                 raise ValueError("no PCM for committed text")
             resp.segments.append((resp.sent, text))
+            if self.audio_output is not None:
+                # Only a fully drained segment may enter history. Cancel clears the source queue.
+                await self.audio_output.wait_for_playout()
+                if not self.live() or self.response is not resp:
+                    return
+                resp.played = resp.sent
             self.commit_played(resp)
             self.metrics.span("tts_segment", started, resp.trace, request, response_id=resp.id)

@@ -10,6 +10,7 @@ dependencies = [
   "httpx==0.28.1",
   "livekit==1.2.1",
   "livekit-api==2.0.1",
+  "livekit-local-inference==0.3.2; python_version >= '3.12'",
   "python-dotenv==1.2.1",
   "uvicorn==0.38.0",
 ]

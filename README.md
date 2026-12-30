@@ -14,8 +14,11 @@ flowchart LR
     Turn -->|"确认话轮结束"| ASR
     ASR -->|"Final"| LLM["千问 · 流式文本"]
     LLM --> TTS["按边界切分 · Edge TTS"]
-    TTS -->|"24 kHz PCM · LiveKit 数据通道"| Player["浏览器 AudioWorklet"]
-    Player -->|"已消费采样数"| History["提交已播放的对话历史"]
+    TTS -->|"24 kHz PCM"| Output["LiveKit AudioSource"]
+    Output -->|"WebRTC 助手音轨"| Player["浏览器音频元素"]
+    Output -->|"完整片段出队"| History["提交对话历史"]
+    TTS -->|"可选 PCM 数据通道"| Worklet["AudioWorklet"]
+    Worklet -->|"已消费采样数"| History
 ```
 
 ## 技术亮点
@@ -23,16 +26,29 @@ flowchart LR
 | 模块 | 实现 |
 | --- | --- |
 | **流式 ASR** | Paraformer 每个话轮独立维护缓存，按 480 ms 音频块接收新增数据。尾点确认后用同一个会话处理剩余音频并定稿。应用启动时预热模型，也可切换为 faster-whisper CPU。 |
-| **动态尾点** | Silero 先判断当前帧是否有语音。规则结合句中停顿、句尾能量、可用的音高、Partial 文本稳定度和中文续接词，动态计算需要等待的静音时长。 |
+| **动态尾点** | Silero 检出停顿后，LiveKit 本地 mini 模型用最近约 2 秒音频和话轮长度预测结束概率。中文续接词优先延长等待，模型结果可将等待调整到配置的上下限。 |
 | **两阶段打断** | 播放中检测到约 128 ms 人声时先短暂暂停。ASR 文本用于识别打断指令、过滤短附和，并确认是否取消原回复。证据不足时可以恢复播放。 |
 | **流式生成与合成** | LLM 生成和 TTS 消费由两个异步任务通过有界队列衔接。首段文本沿标点等合法边界提交，PyAV 将 Edge 返回的 MP3 增量解码为 PCM。 |
-| **播放对齐与追踪** | AudioWorklet 回报已消费采样位置。后端按完整合成片段提交助手历史，避免把已取消的回复内容继续传给 LLM。连接代次和回复代次用于过滤过期事件。服务端记录 Trace ID 与阶段耗时。 |
+| **播放对齐与追踪** | 默认模板使用 WebRTC 助手音轨，服务端按完整片段出队提交历史。PCM 模式使用 AudioWorklet 回报已消费采样位置。连接代次和回复代次用于过滤过期事件。服务端记录 Trace ID 与阶段耗时。 |
 
 当前版本使用混合的单声道麦克风输入。浏览器会请求回声消除和降噪，应用暂未接入旁人语音隔离或目标说话人识别。会话历史存储在内存中，适合本地和单进程部署。
 
+## 尾点和播放设置
+
+在本地 `.env` 设置以下选项，修改后重启应用。新建配置使用 `hybrid` 和 `webrtc`，旧配置缺少这些字段时沿用规则尾点和 PCM 播放。
+
+| 设置 | 行为 |
+| --- | --- |
+| `EOT_MODE=hybrid` | 本地 CPU 推理，需 Python 3.12–3.14 和 `livekit-local-inference==0.3.2`。静音达到约 224 ms 发起预测，用户继续说话时丢弃旧结果。模型尚未返回时使用规则。 |
+| `EOT_MODE=rules` | 使用停顿统计、句尾能量、音高和 Partial 规则。设置非零 `EOT_FIXED_MS` 可优先使用固定等待时间。 |
+| `PLAYBACK_MODE=webrtc` | 服务端发布助手音轨，浏览器直接订阅。暂停会停止送帧，确认打断时清空发送队列。历史以服务端音频队列为准，浏览器和设备仍可能有缓冲。 |
+| `PLAYBACK_MODE=pcm` | 使用可靠数据通道和 AudioWorklet。需要浏览器逐段确认播放进度时选此模式。 |
+
+两种播放模式使用同一套中文打断规则。通过 `/readyz` 查看模式，通过 `/api/metrics` 查看 `eot_inference`、`eot_silence` 和播放指标。WebRTC 的 `turn_to_track_drained` 量到服务端出队，PCM 的 `turn_to_playback_end_ack` 量到浏览器确认。
+
 ## 实测延迟
 
-Windows 本机，RTX 3060 Laptop 6 GB。同一段 2.09 秒合成中文问句，经浏览器麦克风测试轨、LiveKit、真实 ASR、千问和 Edge TTS。
+以下为引入混合尾点和 WebRTC 下行前的 PCM 基线。Windows 本机，RTX 3060 Laptop 6 GB。同一段 2.09 秒合成中文问句，经浏览器麦克风测试轨、LiveKit、真实 ASR、千问和 Edge TTS。
 
 | 指标 | Whisper small CPU INT8，3 次成功的中位数 | Paraformer GPU，1 次完整测试 |
 | --- | ---: | ---: |
@@ -49,13 +65,13 @@ Windows 本机，RTX 3060 Laptop 6 GB。同一段 2.09 秒合成中文问句，�
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-脚本会在项目目录内准备 Python、安装锁定依赖、构建前端并生成本地 `.env`。默认是演示模式，用固定转录和提示音验证链路。另开两个终端，在第一个终端启动 LiveKit：
+脚本会在项目目录内准备 Python、安装锁定依赖、构建前端并生成本地 `.env`。默认是演示模式，用固定转录和提示音验证链路。另开两个终端，在第一个终端启动 LiveKit。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\start-livekit.ps1
 ```
 
-在第二个终端启动应用：
+在第二个终端启动应用。
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn voice.app:create_app --factory --host 127.0.0.1 --port 8000
@@ -90,6 +106,7 @@ EDGE_TTS_VOICE=zh-CN-XiaoxiaoNeural
 | --- | --- |
 | [`voice/gateway.py`](voice/gateway.py) | 房间连接、麦克风订阅和媒体入口 |
 | [`voice/turn.py`](voice/turn.py) | 动态尾点、打断规则与文本切分 |
+| [`voice/endpoint.py`](voice/endpoint.py) | LiveKit 本地尾点预测、异步撤销与指标 |
 | [`voice/streaming_asr.py`](voice/streaming_asr.py) | Paraformer 增量推理和话轮缓存 |
 | [`voice/runtime.py`](voice/runtime.py) | 会话状态、生成与播放调度 |
 | [`web/playback.js`](web/playback.js) | 浏览器 PCM 播放及进度事件 |

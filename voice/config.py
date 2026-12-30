@@ -22,6 +22,8 @@ class Settings:
     lk_secret: str = field(default="secret", repr=False)
     mode: str = "demo"
     vad_mode: str = "auto"
+    eot_mode: str = "rules"
+    playback_mode: str = "pcm"
     asr_provider: str = "whisper"
     paraformer_model: str = ""
     paraformer_device: str = "cuda:0"
@@ -71,6 +73,8 @@ class Settings:
             raise ValueError("Set TTS_PROVIDER=edge|openai and a valid EDGE_TTS_VOICE")
         if self.asr_provider not in {"whisper", "paraformer"}:
             raise ValueError("Set ASR_PROVIDER=whisper|paraformer")
+        if self.eot_mode not in {"rules", "hybrid"} or self.playback_mode not in {"pcm", "webrtc"}:
+            raise ValueError("Set EOT_MODE=rules|hybrid and PLAYBACK_MODE=pcm|webrtc")
         if self.mode == "real":
             model_setting, path = (("PARAFORMER_MODEL", self.paraformer_model)
                                    if self.asr_provider == "paraformer" else ("WHISPER_MODEL", self.whisper_model))
@@ -95,6 +99,7 @@ class Settings:
         names = dict(origin="APP_ORIGIN", access_key="APP_ACCESS_KEY", lk_url="LIVEKIT_URL",
                      lk_key="LIVEKIT_API_KEY", lk_secret="LIVEKIT_API_SECRET", mode="VOICE_MODE",
                      vad_mode="VAD_MODE", asr_provider="ASR_PROVIDER",
+                     eot_mode="EOT_MODE", playback_mode="PLAYBACK_MODE",
                      paraformer_model="PARAFORMER_MODEL", paraformer_device="PARAFORMER_DEVICE",
                      whisper_model="WHISPER_MODEL", whisper_device="WHISPER_DEVICE",
                      whisper_compute="WHISPER_COMPUTE", whisper_language="WHISPER_LANGUAGE",
