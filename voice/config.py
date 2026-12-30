@@ -34,6 +34,7 @@ class Settings:
     llm_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_model: str = DEFAULT_LLM_MODEL
     llm_key: str = field(default="", repr=False)
+    agent_enabled: bool = False
     tts_provider: str = "edge"
     edge_voice: str = "zh-CN-XiaoxiaoNeural"
     tts_url: str = "https://api.openai.com/v1"
@@ -104,6 +105,7 @@ class Settings:
                      whisper_model="WHISPER_MODEL", whisper_device="WHISPER_DEVICE",
                      whisper_compute="WHISPER_COMPUTE", whisper_language="WHISPER_LANGUAGE",
                      llm_url="LLM_URL", llm_model="LLM_MODEL", llm_key="LLM_API_KEY",
+                     agent_enabled="AGENT_ENABLED",
                      tts_provider="TTS_PROVIDER", edge_voice="EDGE_TTS_VOICE",
                      tts_url="TTS_URL", tts_model="TTS_MODEL", tts_voice="TTS_VOICE", tts_key="TTS_API_KEY",
                      max_sessions="MAX_SESSIONS", ttl="SESSION_TTL_SECONDS", idle="IDLE_SECONDS",

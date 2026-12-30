@@ -39,6 +39,7 @@ class Response:
     segments: deque = field(default_factory=deque)
     signal: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+    transition: str = ""
 
 
 class Connection:
@@ -52,6 +53,12 @@ class Connection:
         self.endpoint = LiveKitEndpoint(self) if cfg.eot_mode == "hybrid" and not cfg.eot_fixed else None
         self.audio_output = None
         self.vad = providers.vad()
+        self.agent_loop = None
+        if cfg.agent_enabled:
+            from agent import AgentLoop, ToolExecutor, build_registry
+
+            self.agent_loop = AgentLoop(providers.chat_events, ToolExecutor(build_registry()),
+                                        total_timeout=cfg.llm_timeout)
         self.tasks = set()
         self.writer = asyncio.Lock()
         self.closed = asyncio.Event()
@@ -151,7 +158,10 @@ class Connection:
             self.metrics.count("client_underruns", command.underruns - resp.underruns)
             resp.underruns = command.underruns
         if resp.played == 0 and command.samples:
-            self.metrics.observe("turn_to_first_playback_ack", (time.monotonic() - resp.started) * 1000)
+            elapsed = (time.monotonic() - resp.started) * 1000
+            self.metrics.observe("turn_to_first_playback_ack", elapsed)
+            if resp.transition:
+                self.metrics.observe("transition_to_first_playback_ack", elapsed)
         resp.played = command.samples
         if command.type == "playback_end" and resp.complete and resp.played == resp.sent:
             resp.browser_ended = True
@@ -161,6 +171,8 @@ class Connection:
     def commit_played(self, resp):
         while resp.segments and resp.segments[0][0] <= resp.played:
             _, text = resp.segments.popleft()
+            if not resp.turn.heard and resp.transition == text:
+                self.metrics.count("agent_transition_committed")
             resp.turn.heard += text
             self.session.trim()
             self.metrics.count("played_segments_committed")
@@ -369,6 +381,9 @@ class Connection:
                 await self.emit("error", response=resp, code=code)
 
     async def generate(self, resp, queue):
+        if self.agent_loop is not None:
+            await self.generate_agent(resp, queue)
+            return
         buffer = TextCommit()
         length = 0
         started = time.monotonic()
@@ -398,6 +413,64 @@ class Connection:
             await queue.put(None)
         self.metrics.span("llm_stream", started, resp.trace, request, response_id=resp.id)
 
+    async def generate_agent(self, resp, queue):
+        from agent import TextEvent, ToolCallEvent, ToolResultEvent
+        from .agent_speech import AgentSpeech, TRANSITIONS
+
+        speech = AgentSpeech()
+        started = time.monotonic()
+        request = secrets.token_hex(6)
+        length = 0
+        previous = None
+        messages = self.session.messages()
+        first_part = True
+
+        async def submit(parts):
+            nonlocal first_part
+            for part in parts:
+                if not self.live() or self.response is not resp:
+                    return
+                if first_part and normalized(part) in TRANSITIONS:
+                    resp.transition = part
+                    self.metrics.count("agent_transition_emitted")
+                first_part = False
+                for offset in range(0, len(part), MAX_DELTA):
+                    await self.emit("llm_delta", response=resp, guard=resp, request_id=request,
+                                    text=part[offset:offset + MAX_DELTA])
+                if self.live() and self.response is resp:
+                    await queue.put((part, time.monotonic()))
+
+        async with asyncio.timeout(self.cfg.llm_timeout):
+            async with aclosing(self.agent_loop.run(messages)) as stream:
+                async for event in stream:
+                    if not self.live() or self.response is not resp:
+                        return
+                    if isinstance(event, ToolCallEvent):
+                        self.metrics.count("agent_tool_calls")
+                        await submit(speech.tool_boundary())
+                        continue
+                    if isinstance(event, ToolResultEvent):
+                        self.metrics.count("agent_tool_success" if event.ok else "agent_tool_failure")
+                        speech.tool_ok = event.ok
+                        continue
+                    if not isinstance(event, TextEvent) or not event.text:
+                        continue
+                    now = time.monotonic()
+                    if previous is None:
+                        self.metrics.span("llm_first_delta", started, resp.trace, request, response_id=resp.id)
+                    else:
+                        self.metrics.observe("llm_delta_interval", (now - previous) * 1000)
+                    previous = now
+                    length += len(event.text)
+                    if length > MAX_REPLY_CHARS:
+                        raise ValueError("reply exceeds text limit")
+                    await submit(speech.feed(event.text, low_buffer=resp.sent - resp.played < OUTPUT_HZ // 3))
+            if not self.live() or self.response is not resp:
+                return
+            await submit(speech.finish())
+            await queue.put(None)
+        self.metrics.span("llm_stream", started, resp.trace, request, response_id=resp.id)
+
     async def synthesize(self, resp, queue):
         segment = 0
         text_offset = 0
@@ -417,6 +490,8 @@ class Connection:
                             raise ValueError("invalid provider PCM packet")
                         if resp.sent == sent_before:
                             self.metrics.span("tts_first_pcm", started, resp.trace, request, response_id=resp.id)
+                            if not sent_before and resp.transition:
+                                self.metrics.observe("transition_tts_first_pcm", (time.monotonic() - started) * 1000)
                         samples = len(pcm) // 2
                         if resp.sent + samples > MAX_REPLY_SAMPLES:
                             raise ValueError("reply exceeds audio limit")
@@ -435,7 +510,10 @@ class Connection:
                             if not self.live() or self.response is not resp:
                                 return
                             if not start:
-                                self.metrics.observe("turn_to_first_track_frame", (time.monotonic() - resp.started) * 1000)
+                                elapsed = (time.monotonic() - resp.started) * 1000
+                                self.metrics.observe("turn_to_first_track_frame", elapsed)
+                                if resp.transition:
+                                    self.metrics.observe("transition_to_first_track_frame", elapsed)
                             resp.sent += samples
                             continue
                         resp.sent += samples

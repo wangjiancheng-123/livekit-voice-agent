@@ -215,7 +215,7 @@ def create_app(cfg=None):
                 await writer.wait_closed()
         except (OSError, TimeoutError):
             raise HTTPException(503, "LiveKit signal port unavailable") from None
-        return {"ok": True, "mode": cfg.mode, "playback": cfg.playback_mode,
+        return {"ok": True, "mode": cfg.mode, "playback": cfg.playback_mode, "agent_enabled": cfg.agent_enabled,
                 "eot": "fixed" if cfg.eot_fixed else cfg.eot_mode}
 
     @app.get("/api/metrics")

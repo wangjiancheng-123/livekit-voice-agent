@@ -91,6 +91,7 @@ ASR_PROVIDER=paraformer
 PARAFORMER_MODEL=.models/paraformer-zh-streaming
 PARAFORMER_DEVICE=cuda:0
 LLM_MODEL=qwen3.7-flash
+AGENT_ENABLED=true
 LLM_API_KEY=
 TTS_PROVIDER=edge
 EDGE_TTS_VOICE=zh-CN-XiaoxiaoNeural
@@ -99,6 +100,14 @@ EDGE_TTS_VOICE=zh-CN-XiaoxiaoNeural
 - 无 CUDA 时可选择 `PARAFORMER_DEVICE=cpu`。使用 Whisper 时安装 `faster-whisper`，设置 `ASR_PROVIDER=whisper`，并填写 `WHISPER_MODEL` 指向 CTranslate2 模型目录。
 - Edge TTS 需要联网，使用 Edge 时 `TTS_API_KEY` 可留空。
 - 已按项目的 Conda 目录布局安装到 `D:\conda\envs\test` 时，可用 `start-app.ps1` 启动，或通过 `-CondaEnv` 指定环境目录。
+
+### 语音工具调用
+
+在本地 `.env` 设置 `AGENT_ENABLED=true` 并重启 Python 服务。通过 `/readyz` 确认生效。设置为 `false` 或省略该项时使用原有 `chat()`。真实模式可试说“请计算十七乘以六”或“东京现在几点”。演示模式只提供固定回复。
+
+每条回复独立运行 [AgentLoop](agent/loop.py)，串行执行四则运算和时区查询。模型的工具请求与结果只存在于本次调用的上下文中。文本经 [分句和过渡语处理](voice/agent_speech.py) 后进入原有 TTS 队列。过渡语由模型在本轮直接生成，可能多用一次 TTS 合成。完成声明通过提示词约束和常见表达过滤，仍可能漏掉新的措辞。
+
+PCM 模式按浏览器确认的完整播放片段写入历史。WebRTC 模式以服务端音轨排空为准。确认打断会取消当前回复的模型流、工具等待和合成任务。异步取消依赖工具配合，已经启动的外部操作需要工具自身支持停止或撤销。
 
 ## 阅读代码与测试
 

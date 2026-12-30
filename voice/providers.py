@@ -29,6 +29,7 @@ class Providers(Protocol):
     def open_asr(self) -> StreamingASR | None: ...
     async def transcribe(self, pcm: bytes, *, partial: bool) -> str: ...
     def chat(self, messages: list[dict[str, str]]) -> AsyncIterator[str]: ...
+    def chat_events(self, messages: list[dict], *, tools, tool_choice, max_tokens) -> AsyncIterator["ChatEvent"]: ...
     def speech(self, text: str) -> AsyncIterator[bytes]: ...
     async def close(self): ...
 
@@ -51,6 +52,13 @@ class Demo:
         for delta in ("语音输入已接收。", "这是无需模型的演示回复，", "音频会用提示音展示播放进度。"):
             await asyncio.sleep(0.045)
             yield delta
+
+    async def chat_events(self, messages, *, tools, tool_choice, max_tokens):
+        from agent.events import ChatFinishEvent, TextEvent
+
+        async for text in self.chat(messages):
+            yield TextEvent(text)
+        yield ChatFinishEvent("stop")
 
     async def speech(self, text):
         count = min(20, len(text) + 2)

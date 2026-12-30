@@ -17,6 +17,10 @@ $funasrPackages = Join-Path $CondaEnv "funasr-deps"
 if (Test-Path -LiteralPath $funasrPackages -PathType Container) {
     $env:PYTHONPATH += [IO.Path]::PathSeparator + $funasrPackages
 }
+$agentPackages = Join-Path $CondaEnv "agent-deps"
+if (Test-Path -LiteralPath $agentPackages -PathType Container) {
+    $env:PYTHONPATH += [IO.Path]::PathSeparator + $agentPackages
+}
 $env:TEMP = Join-Path $PSScriptRoot ".install-temp"
 $env:TMP = $env:TEMP
 $env:CUDA_CACHE_PATH = Join-Path $env:TEMP "cuda"
