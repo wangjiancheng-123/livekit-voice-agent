@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
 import httpx
@@ -17,6 +17,9 @@ from .edge_speech import edge_pcm
 from .metrics import Metrics
 from .streaming_asr import Paraformer, StreamingASR
 from .turn import energy
+
+if TYPE_CHECKING:
+    from agent.events import ChatEvent
 
 PCM_PACKET_BYTES = OUTPUT_HZ * 2 * 60 // 1000
 
@@ -75,6 +78,36 @@ class LLMHTTPError(RuntimeError):
             403: "llm_access_denied",
             429: "llm_rate_limited",
         }.get(status, "llm_http_failed")
+
+
+async def _chat_data(provider, payload):
+    cfg = provider.settings
+    host = urlsplit(cfg.llm_url).hostname or ""
+    if cfg.llm_model == DEFAULT_LLM_MODEL and (
+        host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"} or host.endswith(".maas.aliyuncs.com")
+    ):
+        payload["enable_thinking"] = False
+        if payload.get("tools"):
+            payload["tool_stream"] = True
+    async with provider.llm_slots:
+        async with provider.http.stream(
+            "POST", cfg.llm_url.rstrip("/") + "/chat/completions",
+            headers={"Authorization": "Bearer " + cfg.llm_key}, json=payload,
+        ) as stream:
+            if not stream.is_success:
+                raise LLMHTTPError(stream.status_code)
+            pending = bytearray()
+            async for chunk in stream.aiter_bytes():
+                pending.extend(chunk)
+                while (end := pending.find(b"\n")) >= 0:
+                    if end > 16384:
+                        raise ValueError("LLM event exceeds size limit")
+                    line = bytes(pending[:end]).rstrip(b"\r")
+                    del pending[:end + 1]
+                    if line.startswith(b"data:"):
+                        yield line[5:].strip()
+                if len(pending) > 16384:
+                    raise ValueError("incomplete LLM event exceeds size limit")
 
 
 class WhisperWorker:
@@ -175,40 +208,34 @@ class Real:
         return self.paraformer.open_stream() if self.paraformer is not None else None
 
     async def chat(self, messages):
-        cfg = self.settings
         system = {"role": "system", "content": "你是实时语音助手。用自然简短的中文回答，通常两三句话以内。"}
-        payload = {"model": cfg.llm_model, "messages": [system, *messages], "stream": True, "max_tokens": 256}
-        host = urlsplit(cfg.llm_url).hostname or ""
-        if cfg.llm_model == DEFAULT_LLM_MODEL and (
-            host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"} or host.endswith(".maas.aliyuncs.com")
-        ):
-            payload["enable_thinking"] = False
-        async with self.llm_slots:
-            async with self.http.stream(
-                "POST", cfg.llm_url.rstrip("/") + "/chat/completions",
-                headers={"Authorization": "Bearer " + cfg.llm_key},
-                json=payload,
-            ) as stream:
-                if not stream.is_success:
-                    raise LLMHTTPError(stream.status_code)
-                pending = bytearray()
-                async for chunk in stream.aiter_bytes():
-                    pending.extend(chunk)
-                    while (end := pending.find(b"\n")) >= 0:
-                        if end > 16384:
-                            raise ValueError("LLM event exceeds size limit")
-                        line = bytes(pending[:end]).rstrip(b"\r")
-                        del pending[:end + 1]
-                        if not line.startswith(b"data:"):
-                            continue
-                        value = line[5:].strip()
-                        if value == b"[DONE]":
-                            return
-                        choices = json.loads(value).get("choices") or []
-                        if choices and (delta := choices[0].get("delta", {}).get("content")):
-                            yield delta
-                    if len(pending) > 16384:
-                        raise ValueError("incomplete LLM event exceeds size limit")
+        payload = {"model": self.settings.llm_model, "messages": [system, *messages],
+                   "stream": True, "max_tokens": 256}
+        async with aclosing(_chat_data(self, payload)) as data:
+            async for value in data:
+                if value == b"[DONE]":
+                    return
+                choices = json.loads(value).get("choices") or []
+                if choices and (delta := choices[0].get("delta", {}).get("content")):
+                    yield delta
+
+    async def chat_events(self, messages: list[dict], *, tools: list[dict] | None = None,
+                          tool_choice: str | dict | None = None, max_tokens: int = 256) -> AsyncIterator["ChatEvent"]:
+        """Stream one completion from the supplied context, including its terminal metadata."""
+        from .chat_stream import parse_chat_events
+
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        payload = {"model": self.settings.llm_model, "messages": messages, "stream": True,
+                   "stream_options": {"include_usage": True}, "max_tokens": max_tokens}
+        if tools:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        async with aclosing(_chat_data(self, payload)) as data:
+            async with aclosing(parse_chat_events(data)) as events:
+                async for event in events:
+                    yield event
 
     async def speech(self, text):
         cfg = self.settings

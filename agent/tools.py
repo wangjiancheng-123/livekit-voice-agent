@@ -34,7 +34,7 @@ def build_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(ToolSchema(
         name="calculate",
-        description="对两个数进行一次加、减、乘或除运算。",
+        description="仅在需要计算两个已知数的结果时使用。按 a 运算符 b 的顺序执行一次四则运算，除数不能为零。",
         parameters={
             "type": "object",
             "properties": {
@@ -48,7 +48,7 @@ def build_registry() -> ToolRegistry:
     ), calculate)
     registry.register(ToolSchema(
         name="current_time",
-        description="按 IANA 时区名称查询当前时间，例如 Asia/Shanghai。",
+        description="查询指定时区此刻的日期和时间。timezone 使用 IANA 名称，例如 Asia/Shanghai。解释时区概念时无需调用。",
         parameters={
             "type": "object",
             "properties": {"timezone": {"type": "string", "minLength": 1, "maxLength": 128}},

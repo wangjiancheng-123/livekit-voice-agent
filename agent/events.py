@@ -41,3 +41,14 @@ class ToolResultEvent:
 
 
 AgentEvent = TextEvent | ToolCallEvent | ToolResultEvent
+
+
+@dataclass(frozen=True, slots=True)
+class ChatFinishEvent:
+    """Terminal metadata for one model response, consumed by the loop."""
+    finish_reason: Literal["stop", "tool_calls"]
+    completion_tokens: int | None = None
+    type: Literal["chat_finish"] = field(default="chat_finish", init=False)
+
+
+ChatEvent = TextEvent | ToolCallEvent | ChatFinishEvent
