@@ -7,8 +7,11 @@ flowchart LR
   VAD --> ASR["局部及最终 ASR"]
   ASR --> Turn["话轮和打断控制"]
   Turn --> LLM["异步 LLM SSE"]
-  LLM --> Commit["文本安全边界"]
-  Commit --> TTS["分段合成 / 流式 PCM"]
+  LLM -->|可选工具调用| Agent["AgentLoop / 串行工具执行"]
+  Agent -->|本次回复的工具结果| LLM
+  LLM -->|原始模式文本| Commit["TextCommit 分句"]
+  Agent -->|TextEvent| Commit
+  Commit -->|容量 3| TTS["分段合成 / 流式 PCM"]
   TTS -->|WebRTC 助手音轨| Browser["浏览器音频元素"]
   TTS -->|可选可靠 Data Packet| Room
   Room --> Player["AudioWorklet"]
@@ -32,6 +35,30 @@ WebRTC 模式每个房间发布一条助手音轨。服务端用 100 ms 的 Audi
 - 输出在生成、播放、暂停、取消、完成之间变化。重叠输入先做短窗声学暂停，短的语音候选或证据不足时恢复，暂停自动恢复上限 750ms；短指令或具有足够语音证据的内容才可确认打断。判断仍会受扬声器回声、背景说话与 ASR 误差影响。
 - 音频队列最多 25×32ms，SDK 缓冲最多 32 帧并监控溢出，待处理最终识别队列上限 2。Paraformer 在尾点后等待当前增量推理，再用同一话轮缓存处理剩余音频。Whisper 使用整句 PCM。转录慢时，下一句继续接收。
 - LLM/TTS 通过大小为 3 的文本队列并行，任一任务失败由 TaskGroup 取消另一任务。发送端按连接串行发送，PCM 在途窗口为 800ms，播放端缓存上限为 1 秒并在约 120ms 水位起播。音频发送等待 ACK，超时会结束回复。上游文本和回复时长有独立上限。
+
+## Agent 执行与异常恢复
+
+`AGENT_ENABLED=false` 使用 `Real.chat()`，由 Provider 添加系统提示词。开启后，`Connection.generate_agent()` 将 `Session.messages()` 的快照交给 `AgentLoop.run()`。每次运行新建上下文，只添加一次系统提示词。工具请求和结果属于本次回复，下一次回复仅从用户输入与确认播放的助手文本重建历史。
+
+1. `_chat_data()` 持有一个 LLM 槽位并读取千问 SSE。工具参数按 index 拼接，只有收到合法的 `finish_reason=tool_calls`、`[DONE]` 并验证整批调用后才可执行。两种模式都将未收到 `[DONE]` 的 EOF 视为失败。已播完的片段可能已经写入历史。
+2. `AgentLoop` 先关闭本轮流并释放槽位，再逐个执行工具。工具名、JSON 参数及 Schema 由 `ToolExecutor` 校验。结果按 `tool_call_id` 回填私有上下文，每次调用默认限时 5 秒。最多 4 轮，每轮最多 256 个输出 token，总预算 1024。流式服务省略用量时按请求上限扣减。
+3. 只有 `TextEvent` 进入语音分句。模型是否主动说过渡语、是否准确陈述工具状态由提示词引导。程序只对工具边界处的未完成句子使用过渡语白名单。已经分出的完整句子按常见结果表达暂存，其他句子仍可提前播放。该过滤无法验证语义，详见[审查报告](AGENT_REVIEW.md)。
+4. `reply()` 的 TaskGroup 管理生成和合成，确认打断使当前 Response 失效并取消两个任务。暂停只影响播放，生成可能继续到队列满。工具在等待首包之前也能被打断。取消依赖协程配合，外部操作需自行支持停止。连接代次、回复对象以及播放 ACK 共同约束迟到数据。
+5. SSE 或合成失败时取消同组任务，向客户端发送停止和错误事件。播放设备报告 `playback_error` 时先标记连接关闭，由回收任务执行 `gateway.close()`。回收器每秒检查一次，若关闭过程阻塞，其他连接的创建和回收也可能受影响。
+
+## 合成与计时边界
+
+每段 Edge TTS 都新建 WebSocket。首个 MP3 音频块经 PyAV 解析、解码和重采样，积累 1440 个采样后输出 60 ms 的 PCM。末尾允许短包。默认 20 秒合成期限覆盖等待 TTS 槽位、连接、重试、解码、发送和窗口背压。后续分段重新计时。
+
+| 指标 | 起止位置 |
+| --- | --- |
+| `tts_queue` | 文本准备入队到合成任务取出，包含队列满时的等待 |
+| `tts_first_pcm` | 取出文本到首个 PCM，包含槽位和上游等待 |
+| `tts_segment` | 取出文本到合成和发送结束，WebRTC 还包括音轨排空 |
+| `turn_to_first_playback_ack` | 服务端确认尾点到收到首个正采样 ACK，仅 PCM 模式 |
+| `turn_to_playback_end_ack` | 服务端确认尾点到收到完整播放确认，仅 PCM 模式 |
+
+网络握手、首 MP3、解码和首包发送到 ACK 的细分时间来自本地测试探针。生产指标中缺少这些独立计时点。浏览器首次回报的是已消费采样位置，无法单独测量扬声器出声时间。
 
 ## Data Packet v1
 

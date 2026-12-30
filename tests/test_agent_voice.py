@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from collections import deque
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -342,3 +343,61 @@ async def test_stream_failure_does_not_commit_orphan_tool_messages():
         assert core.session.messages() == [{"role": "user", "content": "帮我算一下"}]
     finally:
         await core.close()
+
+
+@pytest.mark.parametrize("failure", ["playback_error", "tts_timeout", "sse_disconnect"])
+async def test_pipeline_failure_releases_streams_and_slots(monkeypatch, failure):
+    """Exercise the real provider context managers with both streams still open."""
+    provider = SpeechProvider()
+    provider.settings = Settings(llm_key="synthetic")
+    provider.llm_slots = asyncio.Semaphore(1)
+    provider.tts_slots = asyncio.Semaphore(1)
+    provider.chat_events = Real.chat_events.__get__(provider)
+    provider.speech = Real.speech.__get__(provider)
+
+    class PendingSSE(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            chunk = {"choices": [{"index": 0, "delta": {"content": "这是第一句话。"}}]}
+            yield b"data: " + json.dumps(chunk).encode() + b"\n\n"
+            await provider.tts_started.wait()
+            if failure == "sse_disconnect":
+                raise httpx.ReadError("disconnected")
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            provider.llm_closed.set()
+
+    async def pending_audio(text, voice):
+        try:
+            provider.tts_started.set()
+            if failure == "playback_error":
+                yield bytes(2880)
+            await asyncio.Event().wait()
+        finally:
+            provider.tts_closed.set()
+
+    monkeypatch.setattr("voice.providers.edge_pcm", pending_audio)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=PendingSSE()))
+    async with httpx.AsyncClient(transport=transport) as provider.http:
+        core, events = connect(provider)
+        if failure == "tts_timeout":
+            core.cfg = replace(core.cfg, tts_timeout=0.1)
+        try:
+            await expect(events, "session_ready")
+            resp = reply(core)
+            if failure == "playback_error":
+                await expect(events, "tts_audio")
+                core.control(Command("playback_error"))
+                assert core.closed.is_set()
+                # The gateway reaper owns connection shutdown after a playback error.
+                await asyncio.wait_for(core.close(), 1)
+            else:
+                assert (await expect(events, "error"))["code"] == "reply_failed"
+                await resp.task
+                assert core.response is None and core.live()
+            assert provider.llm_closed.is_set() and provider.tts_closed.is_set()
+            assert not provider.llm_slots.locked() and not provider.tts_slots.locked()
+            assert not resp.turn.heard and resp.task.done()
+        finally:
+            await core.close()
+        assert not core.tasks

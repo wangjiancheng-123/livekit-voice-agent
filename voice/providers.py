@@ -226,6 +226,7 @@ class Real:
                 choices = json.loads(value).get("choices") or []
                 if choices and (delta := choices[0].get("delta", {}).get("content")):
                     yield delta
+        raise ValueError("SSE ended before [DONE]")
 
     async def chat_events(self, messages: list[dict], *, tools: list[dict] | None = None,
                           tool_choice: str | dict | None = None, max_tokens: int = 256) -> AsyncIterator["ChatEvent"]:

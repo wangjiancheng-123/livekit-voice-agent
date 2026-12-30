@@ -374,6 +374,20 @@ async def test_default_qwen_streams_without_thinking():
 
 
 @pytest.mark.asyncio
+async def test_classic_chat_rejects_unterminated_sse_and_releases_slot():
+    provider = Real.__new__(Real)
+    provider.settings = Settings(llm_key="synthetic")
+    provider.llm_slots = asyncio.Semaphore(1)
+    transport = MockTransport(lambda request: HTTPResponse(
+        200, content=b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'))
+    async with AsyncClient(transport=transport) as provider.http:
+        with pytest.raises(ValueError, match="SSE ended before"):
+            async for _ in provider.chat([{"role": "user", "content": "test"}]):
+                pass
+        assert not provider.llm_slots.locked()
+
+
+@pytest.mark.asyncio
 async def test_llm_rate_limit_reports_provider_failure():
     class LimitedLLM(Demo):
         chat = Real.chat

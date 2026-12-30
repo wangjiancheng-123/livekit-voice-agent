@@ -12,8 +12,11 @@ flowchart LR
     VAD --> Turn["动态尾点与打断"]
     ASR -->|"Partial"| Turn
     Turn -->|"确认话轮结束"| ASR
-    ASR -->|"Final"| LLM["千问 · 流式文本"]
-    LLM --> TTS["按边界切分 · Edge TTS"]
+    ASR -->|"Final"| LLM["千问 · 流式 SSE"]
+    LLM -->|"可选工具请求"| Agent["AgentLoop · 四则运算与时区查询"]
+    Agent -->|"本轮工具结果"| LLM
+    LLM -->|"原始模式文本"| TTS["按边界切分 · Edge TTS"]
+    Agent -->|"TextEvent"| TTS
     TTS -->|"24 kHz PCM"| Output["LiveKit AudioSource"]
     Output -->|"WebRTC 助手音轨"| Player["浏览器音频元素"]
     Output -->|"完整片段出队"| History["提交对话历史"]
@@ -46,7 +49,18 @@ flowchart LR
 
 两种播放模式使用同一套中文打断规则。通过 `/readyz` 查看模式，通过 `/api/metrics` 查看 `eot_inference`、`eot_silence` 和播放指标。WebRTC 的 `turn_to_track_drained` 量到服务端出队，PCM 的 `turn_to_playback_end_ack` 量到浏览器确认。
 
-## 实测延迟
+## 实测延迟与失败率
+
+2026 年 12 月 30 日在 Windows 本机连续测试两组固定文本，独立调用 Edge TTS 各 12 次，均完成。短句和长句的首个 PCM 中位数分别为 1.68 秒、1.32 秒。浏览器联调通过测试音轨输入同一段中文问句，使用真实千问、Paraformer、LiveKit 和 Edge TTS，采用 PCM 播放模式。
+
+| 模式 | 完成 / 尝试 | 首包中位数 | 录音结束到首次播放确认中位数 | 完整播放中位数 |
+| --- | ---: | ---: | ---: | ---: |
+| 原始 | 9 / 10 | 4.42 s | 6.02 s | 15.36 s |
+| Agent | 6 / 10 | 6.39 s | 7.95 s | 12.61 s |
+
+首包和首次播放确认包含后续失败但已到达相应阶段的样本。完整播放仅统计完成的回复。两组各 10 次，生成文本和网络波动不同，无法据此归因于 Agent 开销。首包前的 WebSocket 断开及重试、单段合成的 20 秒总期限是本轮的主要问题。测试使用无头浏览器，没有实体麦克风和扬声器测量。[逐次结果、测量口径与代码审查](docs/AGENT_REVIEW.md)
+
+### 历史基线
 
 以下为引入混合尾点和 WebRTC 下行前的 PCM 基线。Windows 本机，RTX 3060 Laptop 6 GB。同一段 2.09 秒合成中文问句，经浏览器麦克风测试轨、LiveKit、真实 ASR、千问和 Edge TTS。
 
@@ -120,6 +134,7 @@ PCM 模式按浏览器确认的完整播放片段写入历史。WebRTC 模式以
 | [`voice/runtime.py`](voice/runtime.py) | 会话状态、生成与播放调度 |
 | [`web/playback.js`](web/playback.js) | 浏览器 PCM 播放及进度事件 |
 | [架构和协议](docs/ARCHITECTURE.md) | 音频格式、事件协议、会话隔离和背压 |
+| [Agent 审查与测试报告](docs/AGENT_REVIEW.md) | 三阶段变更、失败恢复、Edge TTS 分项计时与逐次结果 |
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
