@@ -61,9 +61,16 @@ class ToolExecutor:
         task = asyncio.create_task(invoke())
         self.pending.add(task)
 
+        def observe_job(job):
+            # The handler may have stopped waiting while a shielded job continued.
+            if not job.cancelled():
+                job.exception()
+
         def finished(done):
             self.pending.discard(done)
             execution.handler_done = True
+            if execution.external_task is not None:
+                execution.external_task.add_done_callback(observe_job)
             if not done.cancelled():
                 # Consume late errors without returning a late value to the caller.
                 done.exception()
@@ -93,8 +100,9 @@ class ToolExecutor:
                 status = ToolStatus.UNKNOWN if tool.external else ToolStatus.CANCELLED
                 return failure("cancelled", "工具执行已中断。", status)
             result = task.result()
-            if execution.external_running:
-                return failure("result_unknown", "工具仍在执行，结果尚未确认。", ToolStatus.UNKNOWN)
+            job = execution.external_task
+            if job is not None and (not job.done() or job.cancelled() or job.exception() is not None):
+                return failure("result_unknown", "工具执行结果尚未确认。", ToolStatus.UNKNOWN)
             if not isinstance(result, dict):
                 raise TypeError("Expected a JSON object")
             json.dumps(result, allow_nan=False)
@@ -104,6 +112,8 @@ class ToolExecutor:
             cancel_wait()
             raise
         except ToolInputError as error:
+            if execution.external_task is not None:
+                return failure("result_unknown", "工具执行结果尚未确认。", ToolStatus.UNKNOWN)
             return failure("invalid_arguments", str(error))
         except Exception:
             # Do not pass internal exception messages or tracebacks to the model.

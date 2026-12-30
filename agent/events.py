@@ -27,7 +27,7 @@ class ToolExecution:
     @property
     def external_running(self) -> bool | None:
         """None when the adapter cannot observe the external job."""
-        if self.external_task is None:
+        if self.external_task is None or self.external_task.cancelled():
             return None
         return not self.external_task.done()
 

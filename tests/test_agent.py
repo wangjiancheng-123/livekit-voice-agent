@@ -178,6 +178,33 @@ async def test_cancelled_wait_does_not_claim_external_job_stopped():
     assert execution.external_running is False and execution.status == ToolStatus.UNKNOWN
 
 
+@pytest.mark.parametrize("outcome", ["cancelled", "exception", "completed"])
+async def test_external_job_must_confirm_success_even_when_handler_returns_a_dict(outcome):
+    async def handler(*, execution):
+        job = execution.external_task = asyncio.get_running_loop().create_future()
+        if outcome == "cancelled":
+            job.cancel()
+        elif outcome == "exception":
+            job.set_exception(RuntimeError("private failure"))
+        else:
+            job.set_result(42)
+        return {"value": 42}
+
+    registry = ToolRegistry()
+    registry.register(ToolSchema("job", "test", {"type": "object"}), handler, external=True)
+    execution = ToolExecution("external")
+    result = await ToolExecutor(registry).execute(ToolCallEvent("external", "job", "{}"), execution)
+    assert execution.handler_done and not execution.wait_cancelled
+    if outcome == "completed":
+        assert result.ok and execution.status == ToolStatus.SUCCEEDED
+    else:
+        assert result.status == execution.status == ToolStatus.UNKNOWN
+        assert result.result is None and result.error.code == "result_unknown"
+        assert "private failure" not in json.dumps(asdict(result))
+    if outcome == "cancelled":
+        assert execution.external_running is None
+
+
 async def test_timeout_detaches_noncooperative_handler_without_accepting_late_result():
     release = asyncio.Event()
     execution = ToolExecution("late")
